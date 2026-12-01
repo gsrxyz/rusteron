@@ -99,6 +99,8 @@ mod archive_guide_doctests {}
 mod issue_regressions {}
 
 #[cfg(test)]
+mod credentials_tests;
+#[cfg(test)]
 mod custom_tests;
 
 use bindings::*;
@@ -1205,13 +1207,12 @@ mod tests {
             Aeron::nano_clock()
         ));
         let request = find_unused_udp_port(19000).unwrap();
-        let response = find_unused_udp_port(request + 1).unwrap();
-        let events = find_unused_udp_port(response + 1).unwrap();
+        let events = find_unused_udp_port(request + 1).unwrap();
         let driver = EmbeddedArchiveMediaDriverProcess::start(
             root.join("driver").to_str().unwrap(),
             root.join("archive").to_str().unwrap(),
             &format!("aeron:udp?endpoint=localhost:{request}"),
-            &format!("aeron:udp?endpoint=localhost:{response}"),
+            "aeron:udp?endpoint=localhost:0",
             &format!("aeron:udp?endpoint=localhost:{events}"),
         )?;
         Ok((driver, root))
@@ -1720,7 +1721,7 @@ mod tests {
     }
 
     pub const ARCHIVE_CONTROL_REQUEST: &str = "aeron:udp?endpoint=localhost:8010";
-    pub const ARCHIVE_CONTROL_RESPONSE: &str = "aeron:udp?endpoint=localhost:8011";
+    pub const ARCHIVE_CONTROL_RESPONSE: &str = "aeron:udp?endpoint=localhost:0";
     pub const ARCHIVE_RECORDING_EVENTS: &str = "aeron:udp?control-mode=dynamic|control=localhost:8012";
 
     #[test]
@@ -2074,12 +2075,11 @@ mod tests {
         let archive_dir = format!("target/aeron/{}/archive", id);
 
         let request_port = find_unused_udp_port(8000).expect("Could not find port");
-        let response_port = find_unused_udp_port(request_port + 1).expect("Could not find port");
-        let recording_event_port = find_unused_udp_port(response_port + 1).expect("Could not find port");
+        let recording_event_port = find_unused_udp_port(request_port + 1).expect("Could not find port");
         let request_control_channel = &format!("aeron:udp?endpoint=localhost:{}", request_port);
-        let response_control_channel = &format!("aeron:udp?endpoint=localhost:{}", response_port);
+        // Each connection needs its own response endpoint while earlier subscriptions close.
+        let response_control_channel = "aeron:udp?endpoint=localhost:0";
         let recording_events_channel = &format!("aeron:udp?endpoint=localhost:{}", recording_event_port);
-        assert_ne!(request_control_channel, response_control_channel);
 
         let archive_media_driver = EmbeddedArchiveMediaDriverProcess::build_and_start(
             &aeron_dir,
@@ -2105,7 +2105,7 @@ mod tests {
             let archive_context = AeronArchiveContext::new()?;
             archive_context.set_aeron(&aeron)?;
             archive_context.set_control_request_channel(&request_control_channel.as_str().into_c_string())?;
-            archive_context.set_control_response_channel(&response_control_channel.as_str().into_c_string())?;
+            archive_context.set_control_response_channel(&response_control_channel.into_c_string())?;
             archive_context.set_recording_events_channel(&recording_events_channel.as_str().into_c_string())?;
             archive_context.set_error_handler(Some(error_handler.clone()))?;
             Ok((aeron, archive_context))
@@ -2308,12 +2308,11 @@ mod tests {
         let (aeron, context, driver, _publication_errors, _errors) = start_aeron_archive()?;
         let first = context.aeron_archive_connect(valgrind_timeout(30))?;
         let request = find_unused_udp_port(18000).ok_or("no request port")?;
-        let response = find_unused_udp_port(request + 1).ok_or("no response port")?;
-        let events = find_unused_udp_port(response + 1).ok_or("no events port")?;
+        let events = find_unused_udp_port(request + 1).ok_or("no events port")?;
         let second_process = driver.start_on_existing_driver(
             &format!("{}-second", driver.archive_dir.to_str()?),
             &format!("aeron:udp?endpoint=localhost:{request}"),
-            &format!("aeron:udp?endpoint=localhost:{response}"),
+            "aeron:udp?endpoint=localhost:0",
             &format!("aeron:udp?endpoint=localhost:{events}"),
             first.get_archive_id() + 1,
         )?;
@@ -2984,19 +2983,16 @@ mod tests {
 
         let test_result: Result<(), Box<dyn error::Error>> = (|| {
             let request_port = find_unused_udp_port(9000).expect("Could not find port");
-            let response_port = find_unused_udp_port(request_port + 1).expect("Could not find port");
             let context = AeronArchiveContext::new()?;
             context.set_aeron(&aeron)?;
             context
                 .set_control_request_channel(&format!("aeron:udp?endpoint=127.0.0.1:{request_port}").into_c_string())?;
-            context.set_control_response_channel(
-                &format!("aeron:udp?endpoint=127.0.0.1:{response_port}").into_c_string(),
-            )?;
-            let endpoint = format!("endpoint=127.0.0.1:{response_port}|");
+            context.set_control_response_channel(c"aeron:udp?endpoint=127.0.0.1:0")?;
+            let endpoint = "endpoint=127.0.0.1:0|";
             let receivers = || {
                 let mut count = 0;
                 aeron.counters_reader().foreach_counter_fn(|_, _, _, _, label: &str| {
-                    if label.starts_with("rcv-channel:") && label.contains(&endpoint) {
+                    if label.starts_with("rcv-channel:") && label.contains(endpoint) {
                         count += 1;
                     }
                 });

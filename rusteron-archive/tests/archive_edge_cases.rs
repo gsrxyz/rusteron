@@ -20,13 +20,12 @@ struct Running {
 fn start_archive_process() -> EmbeddedArchiveMediaDriverProcess {
     let id = Aeron::nano_clock();
     let request = find_unused_udp_port(17400).unwrap();
-    let response = find_unused_udp_port(request + 1).unwrap();
-    let events = find_unused_udp_port(response + 1).unwrap();
+    let events = find_unused_udp_port(request + 1).unwrap();
     EmbeddedArchiveMediaDriverProcess::build_and_start(
         &format!("target/aeron/{id}/shm"),
         &format!("target/aeron/{id}/archive"),
         &format!("aeron:udp?endpoint=localhost:{request}"),
-        &format!("aeron:udp?endpoint=localhost:{response}"),
+        "aeron:udp?endpoint=localhost:0",
         &format!("aeron:udp?endpoint=localhost:{events}"),
     )
     .unwrap()
@@ -245,8 +244,7 @@ fn a_lost_archive_process_turns_requests_into_errors_within_the_message_timeout(
     let context = AeronContext::new().unwrap();
     context.set_dir(&process.aeron_dir).unwrap();
     context.set_error_handler(Some(|_: i32, _: &str| {})).unwrap();
-    // Aeron::new waits for the driver. Connect once, so an earlier subscription cannot
-    // still hold the response endpoint in CLOSING state.
+    // Aeron::new waits for the driver.
     let aeron = Aeron::new(&context).unwrap();
     aeron.start().unwrap();
     let archive = AeronArchiveAsyncConnect::new_with_aeron(&process.archive_context(&aeron).unwrap(), &aeron)

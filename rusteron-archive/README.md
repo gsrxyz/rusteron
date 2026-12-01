@@ -60,6 +60,28 @@ The archive retains the supplied client. Dropping your original client handle
 does not invalidate the connection. Use the original owning client when creating
 publications or subscriptions. `archive.aeron()` is a borrowed view.
 
+## Authentication
+
+Supply credentials before connecting to an archive that requires authentication.
+`set_credentials` copies arbitrary bytes, including NULs and non-UTF-8 data:
+
+```rust
+#![forbid(unsafe_code)]
+use rusteron_archive::{AeronArchiveContext, AeronCError};
+
+fn archive_context(credentials: &[u8]) -> Result<AeronArchiveContext, AeronCError> {
+    let mut context = AeronArchiveContext::new()?;
+    context.set_credentials(credentials)?;
+    Ok(context)
+}
+```
+
+For rotating credentials or challenge responses, implement `AeronArchiveCredentials`
+and call `set_credentials_supplier_handler`. Both trait methods return owned bytes.
+
+The context and its connections retain the supplier. Rusteron owns each buffer until
+Aeron frees it or the supplier drops. Credential callback logs contain no credential bytes.
+
 ## Typical workflow
 
 1. Start recording a channel and stream.

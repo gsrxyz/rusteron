@@ -103,18 +103,17 @@ mod tests {
         let archive_dir = format!("target/aeron/{}_{}/archive", id, aeron_dir_suffix);
 
         let request_port = find_unused_udp_port(start_port).expect("Could not find port");
-        let response_port = find_unused_udp_port(request_port + 1).expect("Could not find port");
-        let recording_event_port = find_unused_udp_port(response_port + 1).expect("Could not find port");
+        let recording_event_port = find_unused_udp_port(request_port + 1).expect("Could not find port");
 
         let request_control_channel = format!("aeron:udp?endpoint=localhost:{}", request_port);
-        let response_control_channel = format!("aeron:udp?endpoint=localhost:{}", response_port);
+        let response_control_channel = "aeron:udp?endpoint=localhost:0";
         let recording_events_channel = format!("aeron:udp?endpoint=localhost:{}", recording_event_port);
 
         let archive_media_driver = EmbeddedArchiveMediaDriverProcess::build_and_start(
             &aeron_dir,
             &archive_dir,
             &request_control_channel,
-            &response_control_channel,
+            response_control_channel,
             &recording_events_channel,
         )
         .expect("Failed to start Java process");
