@@ -4,6 +4,11 @@ Main changes, newest first, grouped by published crate version. Release-only
 commits, build logs, and changes later reverted or superseded are omitted.
 Early history predating the available release tags is grouped separately.
 
+## 0.3.4
+
+- Added `AeronArchiveContext::set_credentials` for binary credentials and
+  `set_credentials_supplier_handler` with `AeronArchiveCredentials` for challenge responses.
+
 ## 0.3.3
 
 - Upgraded to Aeron 1.54.3

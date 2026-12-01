@@ -2427,14 +2427,183 @@ impl<F: FnMut(&[u8], &AeronHeader<Borrowed<aeron_header_t>>) -> aeron_controlled
 // generated `aeron_custom.rs` of rusteron-archive ONLY. Unlike the common custom file,
 // this one may reference archive-only types (AeronArchive, AeronArchiveContext, ...).
 
+/// Supplies binary credentials for archive connections and challenge responses.
+///
+/// Aeron can request initial credentials again when it retries a connection.
+/// Each connection retains its supplier until native cleanup finishes. Rusteron
+/// owns returned buffers until Aeron frees them or the supplier drops.
+/// A callback panic returns no credentials to C.
+pub trait AeronArchiveCredentials: 'static {
+    fn encoded_credentials(&mut self) -> Vec<u8>;
+
+    /// Respond to a binary challenge. The default supplies an empty response.
+    fn on_challenge(&mut self, _challenge: &[u8]) -> Vec<u8> {
+        Vec::new()
+    }
+}
+
+struct StaticArchiveCredentials(Vec<u8>);
+
+impl AeronArchiveCredentials for StaticArchiveCredentials {
+    fn encoded_credentials(&mut self) -> Vec<u8> {
+        self.0.clone()
+    }
+}
+
+struct ArchiveCredentialsBuffer {
+    native: aeron_archive_encoded_credentials_t,
+    _data: Box<[u8]>,
+}
+
+struct ArchiveCredentialsState<T> {
+    supplier: T,
+    // C keeps pointers into these boxes. Their addresses must stay fixed as the Vec grows.
+    // The read-only supplier getters do not call on_free. The supplier owns those
+    // buffers until it drops.
+    allocations: Vec<Box<ArchiveCredentialsBuffer>>,
+}
+
+impl<T> ArchiveCredentialsState<T> {
+    fn allocate(&mut self, bytes: Vec<u8>) -> *mut aeron_archive_encoded_credentials_t {
+        let Ok(length) = u32::try_from(bytes.len()) else {
+            return std::ptr::null_mut();
+        };
+        let data = bytes.into_boxed_slice();
+        let mut buffer = Box::new(ArchiveCredentialsBuffer {
+            native: aeron_archive_encoded_credentials_t {
+                data: data.as_ptr().cast(),
+                length,
+            },
+            _data: data,
+        });
+        let pointer = &mut buffer.native as *mut _;
+        self.allocations.push(buffer);
+        pointer
+    }
+}
+
+unsafe extern "C" fn archive_credentials_encoded<T: AeronArchiveCredentials>(
+    clientd: *mut std::os::raw::c_void,
+) -> *mut aeron_archive_encoded_credentials_t {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: the context and its connections retain the registered Handler.
+        let mut state = unsafe { Handler::<ArchiveCredentialsState<T>>::lock_raw(clientd) };
+        let bytes = state.supplier.encoded_credentials();
+        state.allocate(bytes)
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+unsafe extern "C" fn archive_credentials_challenge<T: AeronArchiveCredentials>(
+    challenge: *mut aeron_archive_encoded_credentials_t,
+    clientd: *mut std::os::raw::c_void,
+) -> *mut aeron_archive_encoded_credentials_t {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: Aeron supplies a live challenge valid throughout this callback.
+        let Some(challenge) = (unsafe { challenge.as_ref() }) else {
+            return std::ptr::null_mut();
+        };
+        let bytes = if challenge.length == 0 {
+            &[]
+        } else {
+            if challenge.data.is_null() || challenge.length as usize > isize::MAX as usize {
+                return std::ptr::null_mut();
+            }
+            // SAFETY: Aeron supplies length readable bytes for this callback.
+            // The supplier's signature prevents it from retaining the slice.
+            unsafe { std::slice::from_raw_parts(challenge.data.cast::<u8>(), challenge.length as usize) }
+        };
+        // SAFETY: the context and its connections retain the registered Handler.
+        let mut state = unsafe { Handler::<ArchiveCredentialsState<T>>::lock_raw(clientd) };
+        let response = state.supplier.on_challenge(bytes);
+        state.allocate(response)
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+unsafe extern "C" fn archive_credentials_free<T: AeronArchiveCredentials>(
+    credentials: *mut aeron_archive_encoded_credentials_t,
+    clientd: *mut std::os::raw::c_void,
+) {
+    if credentials.is_null() {
+        return;
+    }
+    // SAFETY: the context retains the Handler through this cleanup callback.
+    let mut state = unsafe { Handler::<ArchiveCredentialsState<T>>::lock_raw(clientd) };
+    if let Some(index) = state
+        .allocations
+        .iter()
+        .position(|buffer| std::ptr::eq(&buffer.native, credentials))
+    {
+        state.allocations.swap_remove(index);
+    }
+}
+
+impl AeronArchiveContext {
+    /// Copy binary credentials for subsequent archive connections.
+    ///
+    /// ```
+    /// #![forbid(unsafe_code)]
+    /// use rusteron_archive::{AeronArchiveContext, AeronCError};
+    /// fn archive_context(credentials: &[u8]) -> Result<AeronArchiveContext, AeronCError> {
+    ///     let mut context = AeronArchiveContext::new()?;
+    ///     context.set_credentials(credentials)?;
+    ///     Ok(context)
+    /// }
+    /// ```
+    ///
+    /// Changing this context does not change credentials already copied into a connection.
+    pub fn set_credentials(&mut self, credentials: &[u8]) -> Result<(), AeronCError> {
+        u32::try_from(credentials.len())
+            .map_err(|_| AeronCError::with_message(-1, "credentials exceed the native u32 length limit"))?;
+        self.set_credentials_supplier_handler(StaticArchiveCredentials(credentials.to_vec()))
+    }
+
+    /// Set a credentials supplier for initial authentication and challenge responses.
+    ///
+    /// Rusteron releases the supplier after its last context or connection drops.
+    /// Existing connections keep their supplier when this context replaces it.
+    pub fn set_credentials_supplier_handler<T: AeronArchiveCredentials>(
+        &mut self,
+        supplier: T,
+    ) -> Result<(), AeronCError> {
+        self.inner.check_configurable()?;
+        let handler = Handler::new(ArchiveCredentialsState {
+            supplier,
+            allocations: Vec::new(),
+        });
+        // SAFETY: these callbacks use the registered Handler's type. The native
+        // setter stores its pointer. The context retains the Handler through cleanup
+        // and copies that ownership into each connection.
+        let result = unsafe {
+            aeron_archive_context_set_credentials_supplier(
+                self.get_inner(),
+                Some(archive_credentials_encoded::<T>),
+                Some(archive_credentials_challenge::<T>),
+                Some(archive_credentials_free::<T>),
+                handler.as_raw(),
+            )
+        };
+        if result < 0 {
+            return Err(AeronCError::from_code(result));
+        }
+        self.inner
+            .as_owned()
+            .ok_or_else(|| AeronCError::with_message(-1, format!("set_credentials_supplier_handler error")))?
+            .replace_callback_dependency("archive_credentials", Some(handler));
+        Ok(())
+    }
+}
+
 impl<S: ResourceStorage<aeron_archive_credentials_supplier_t>> AeronArchiveCredentialsSupplier<S> {
     /// Return the supplied credentials, or `None` if the supplier has none.
     #[inline]
     pub fn encoded_credentials(&self) -> Option<Ref<'_, AeronArchiveEncodedCredentials>> {
         let result = unsafe { aeron_archive_credentials_supplier_encoded_credentials(self.get_inner()) };
         #[cfg(feature = "log-c-bindings")]
-        log::info!("aeron_archive_credentials_supplier_encoded_credentials returned {result:?}");
-        std::ptr::NonNull::new(result).map(|ptr| unsafe { Ref::new(AeronArchiveEncodedCredentials::from_ptr(ptr.as_ptr())) })
+        log::info!("archive credentials supplied: {}", !result.is_null());
+        std::ptr::NonNull::new(result)
+            .map(|ptr| unsafe { Ref::new(AeronArchiveEncodedCredentials::from_ptr(ptr.as_ptr())) })
     }
 
     /// Return credentials for the challenge, or `None` if the supplier has none.
@@ -2446,8 +2615,9 @@ impl<S: ResourceStorage<aeron_archive_credentials_supplier_t>> AeronArchiveCrede
         let result =
             unsafe { aeron_archive_credentials_supplier_on_challenge(self.get_inner(), encoded_challenge.get_inner()) };
         #[cfg(feature = "log-c-bindings")]
-        log::info!("aeron_archive_credentials_supplier_on_challenge returned {result:?}");
-        std::ptr::NonNull::new(result).map(|ptr| unsafe { Ref::new(AeronArchiveEncodedCredentials::from_ptr(ptr.as_ptr())) })
+        log::info!("archive challenge response supplied: {}", !result.is_null());
+        std::ptr::NonNull::new(result)
+            .map(|ptr| unsafe { Ref::new(AeronArchiveEncodedCredentials::from_ptr(ptr.as_ptr())) })
     }
 }
 
