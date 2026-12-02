@@ -3576,14 +3576,22 @@ fn generate_debug_fields(
         })
         .collect();
     let mut result = vec![];
+    // Debug output ends up in logs, so text and bytes that can hold secrets are never read
+    let is_secret = |name: &str| {
+        ["credential", "password", "secret", "challenge"]
+            .iter()
+            .any(|word| wrapper.type_name.contains(word) || name.contains(word))
+    };
     for field in &wrapper.fields {
         let text = field.is_c_string_any();
         let value = !field.is_any_pointer()
             && (field.is_primitive() || field.is_byte_array() || wrappers.contains_key(&field.c_type));
-        if (text || value)
-            && let Some(getter) = getters.get(&field.name)
+        let name = &field.name;
+        if (text || field.is_byte_array()) && is_secret(name) {
+            result.push(quote! { .field(#name, &"<redacted>") });
+        } else if (text || value)
+            && let Some(getter) = getters.get(name)
         {
-            let name = &field.name;
             result.push(quote! { .field(#name, &#getter) });
         }
     }
@@ -3605,7 +3613,9 @@ fn generate_debug_fields(
         } else {
             continue;
         };
-        if let Some(getter) = getters.get(&getter) {
+        if method.return_type.is_c_string_any() && is_secret(name) {
+            result.push(quote! { .field(#name, &"<redacted>") });
+        } else if let Some(getter) = getters.get(&getter) {
             result.push(quote! { .field(#name, &#getter) });
         }
     }
@@ -5030,6 +5040,44 @@ mod tests {
                 assert!(debug.contains(present), "{name}: {debug}");
             }
             assert!(!debug.contains(absent), "{name}: {debug}");
+        }
+    }
+
+    #[test]
+    fn debug_redacts_secret_text() {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("bindings/archive.rs");
+        let bindings = crate::parse_bindings(&path);
+        for (native, secret) in [
+            ("aeron_archive_encoded_credentials_t", "data"),
+            ("aeron_archive_control_response_poller_t", "encoded_challenge_buffer"),
+        ] {
+            let generated = generate_rust_code(
+                &bindings.wrappers[native],
+                &bindings.wrappers,
+                false,
+                false,
+                true,
+                &bindings.handlers,
+                &bindings.constants,
+            );
+            let file = syn::parse2::<syn::File>(generated).unwrap();
+            let debug = file
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    syn::Item::Impl(item)
+                        if item
+                            .trait_
+                            .as_ref()
+                            .is_some_and(|(path, _)| path.segments.last().unwrap().ident == "Debug") =>
+                    {
+                        Some(item.to_token_stream().to_string())
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            assert!(!debug.contains(&format!("self . {secret} ()")), "{native}: {debug}");
+            assert!(debug.contains("<redacted>"), "{native}: {debug}");
         }
     }
 

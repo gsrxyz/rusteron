@@ -1,4 +1,3 @@
-
 type aeron_client_registering_resource_t = aeron_client_registering_resource_stct;
 unsafe impl NativeResource for aeron_agent_runner_t {
     type Policy = LocalResource;
@@ -4900,7 +4899,7 @@ impl<S: ResourceStorage<aeron_archive_control_response_poller_t>> core::fmt::Deb
             .field("version", &self.version())
             .field("error_message", &unsafe { self.error_message() })
             .field("error_message_malloced_len", &self.error_message_malloced_len())
-            .field("encoded_challenge_buffer", &unsafe { self.encoded_challenge_buffer() })
+            .field("encoded_challenge_buffer", &"<redacted>")
             .field(
                 "encoded_challenge_buffer_malloced_len",
                 &self.encoded_challenge_buffer_malloced_len(),
@@ -5609,7 +5608,7 @@ impl<S: ResourceStorage<aeron_archive_encoded_credentials_t>> core::fmt::Debug f
         }
         f.debug_struct(stringify!(AeronArchiveEncodedCredentials))
             .field("inner", &self.inner)
-            .field("data", &self.data())
+            .field("data", &"<redacted>")
             .field("length", &self.length())
             .finish()
     }
@@ -51031,4 +51030,3 @@ unsafe extern "C" fn aeron_agent_on_close_func_t_callback_for_once_closure_catch
         closure()
     })
 }
-
