@@ -1,3 +1,4 @@
+
 type aeron_client_registering_resource_t = aeron_client_registering_resource_stct;
 unsafe impl NativeResource for aeron_agent_runner_t {
     type Policy = LocalResource;
@@ -37258,3 +37259,4 @@ unsafe extern "C" fn aeron_agent_on_close_func_t_callback_for_once_closure_catch
         closure()
     })
 }
+
