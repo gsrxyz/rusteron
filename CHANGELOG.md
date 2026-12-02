@@ -6,6 +6,24 @@ Early history predating the available release tags is grouped separately.
 
 ## 0.3.5
 
+- Breaking: client add/remove methods for counter and close handlers now require
+  `unsafe`. Aeron C can leave a stack command queued if the conductor times out.
+  Use conductor invoker mode or configure handlers on the context before start.
+  Add operations retain callback state before the native call, including failures.
+- Handwritten native storage policies replace type-specific layouts in the generator.
+  Archive proxy construction and cleanup now live in the Archive custom code.
+- Shared owners use ordinary Rust initialization. Images and Archive proxies retain
+  parents through the dependency list. Fixed and dynamic Archive credentials use
+  the same supplier code, without a response-descriptor cache.
+- Low-level replication owners no longer reserve 112 bytes for builder inputs.
+  Owned builders retain inputs through ordinary dependencies. Reusable builders
+  still provide allocation-free scoped requests through `with_params`.
+- Generated allocation tests count allocation and reallocation calls on their own
+  thread. Scalar output getters use initialized values without function exceptions.
+- Generated methods select their error type before emitting signatures and bodies.
+  Archive error selection no longer rewrites documentation or generated token text.
+  Async constructors identify parents and clients from native argument types.
+
 - The generator checks String output contracts against native signatures before
   using uninitialized capacity. Unknown writers keep initialized buffers.
 - The generator uses argument borrowing metadata for scoped parameter inputs.
@@ -18,32 +36,24 @@ Early history predating the available release tags is grouped separately.
 - Persistent subscription contexts copy parent dependencies into one vector.
   Context copying removes the temporary vector and reserves the destination once.
 
-- Archive proxies retain their context and publication in their owner.
-  Proxy creation uses one Rust allocation instead of two.
 - Persistent subscription setters retain parent Arcs without allocating another Arc.
   Replacing a client after the first assignment uses no Rust allocation.
 - Generated constructors borrow Archive contexts until they retain the parent.
   This removes a temporary Arc clone and drop.
 
 - Header values share one Rust allocation with their owner instead of using two.
-- Retained images store their subscription in the image owner.
-  Image lookup uses one Rust allocation instead of two and initializes the owner in place.
 - Handle dependencies retain the parent's existing Arc without allocating another Arc.
   Typed dependency lookup and shared-to-local dependency copies keep their existing behavior.
 
 - URI builders and owned URI structs share one Rust allocation with their Arc owner.
   Each constructor uses one Rust allocation instead of two.
-- Rust owners that contain native values initialize their fields in their final allocation.
-  This removes temporary owner copies for shared claims and Archive parameters.
 - URI builder String output no longer clears unused capacity.
   Aeron C formats the output, and Rust validates the prefix through its first NUL.
 
 - Replay and replication parameters keep their native value inside the shared Rust owner.
-  Replication builders also retain text and credentials in that allocation.
-  Default owned replication requests use one Rust allocation instead of five.
 - Generated native text getters have String destination methods such as `get_dir_into`.
   They copy the complete text and reuse the destination's allocation when it fits.
-- URI builder parsing uses stack storage for inputs below 2048 bytes.
+- URI builder parsing uses stack storage for inputs below 512 bytes.
   Longer inputs retain the heap fallback. Native parse errors keep their error codes.
 
 - Shared buffer claims keep their native value and Rust owner in one allocation.
@@ -52,18 +62,16 @@ Early history predating the available release tags is grouped separately.
   This removes two atomic exchanges on x86-64.
 - Replication parameter setters retain text capacity across length changes.
   Four-field updates within that capacity avoid four Rust allocations.
-- Text URI setters and key removal use stack storage below 2048 bytes.
-  Inputs of 2048 bytes or more retain the heap fallback.
+- Text URI setters and key removal use stack storage below 512 bytes.
+  Inputs of 512 bytes or more retain the heap fallback.
 
 - Dynamic Archive credential suppliers retain returned vectors without shrinking them.
-  They reuse one freed response descriptor and release its credential bytes on free.
+  The native free callback releases each response and its credential bytes.
 - Added `new_borrowed` to the four fragment assembler types.
   The delegate stays borrowed through native cleanup. Handlers larger than zero bytes avoid one Rust allocation.
 
-- Static Archive credentials now reuse immutable responses across native requests.
-  Context and connection dependencies retain the responses through native cleanup.
-- Replication parameter builders allocate each C string once and retain the
-  credential descriptor with its strings. Building owned parameters removes five Rust allocations.
+- Replication parameter builders retain text and the credential descriptor through
+  their owner dependencies. Cloned parameters keep those inputs alive.
 - Added `AeronArchiveReplicationParamsBuilder::with_params` for scoped parameters.
   Native replication calls accept its borrowed storage without a Rust params owner.
 

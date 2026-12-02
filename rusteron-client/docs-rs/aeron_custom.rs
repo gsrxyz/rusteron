@@ -1,4 +1,186 @@
 
+impl<S: ResourceStorage<aeron_t>> Aeron<S> {
+    #[inline]
+    unsafe fn update_client_handler<H: ResourceHandleExt>(
+        &self,
+        pair: &H,
+        retain: bool,
+        name: &str,
+        call: unsafe extern "C" fn(*mut aeron_t, *mut H::Native) -> i32,
+    ) -> Result<i32, AeronCError>
+    where
+        SharedResource: AcceptHandleDependency<H::Native>,
+    {
+        if retain {
+            let owner = self
+                .inner
+                .as_owned()
+                .ok_or_else(|| AeronCError::with_message(-1, "callback registration requires an owning client"))?;
+            // A failed add can still be queued in C. Retain before submitting it.
+            owner.add_handle_dependency(pair);
+        }
+        // SAFETY: the caller guarantees conductor progress before the native timeout.
+        let result = unsafe { call(self.get_inner(), pair.resource().get()) };
+        #[cfg(feature = "log-c-bindings")]
+        log::info!(
+            "{name}({:p}, {:p}) -> {result}",
+            self.get_inner(),
+            pair.resource().get()
+        );
+        if result < 0 {
+            Err(AeronCError::from_code(result))
+        } else {
+            Ok(result)
+        }
+    }
+
+    /// Adds a handler for available counters.
+    /// The client retains the handler until cleanup, including when C returns an error.
+    ///
+    /// # Safety
+    /// The conductor must process this command before the driver timeout. Aeron C
+    /// leaves a pointer to a stack command queued on timeout. Use conductor invoker
+    /// mode for synchronous processing. Keep the client live throughout the call.
+    #[inline]
+    pub unsafe fn add_available_counter_handler(&self, pair: &AeronAvailableCounterPair) -> Result<i32, AeronCError> {
+        // SAFETY: the caller guarantees the native command completes before timeout.
+        unsafe {
+            self.update_client_handler(
+                pair,
+                true,
+                stringify!(aeron_add_available_counter_handler),
+                aeron_add_available_counter_handler,
+            )
+        }
+    }
+
+    /// Removes a handler for available counters.
+    /// Removal keeps Rust's retained handler alive until client cleanup.
+    ///
+    /// # Safety
+    /// The conductor must process this command before the driver timeout. Aeron C
+    /// leaves a pointer to a stack command queued on timeout. Use conductor invoker
+    /// mode for synchronous processing. Keep the client live throughout the call.
+    #[inline]
+    pub unsafe fn remove_available_counter_handler(
+        &self,
+        pair: &AeronAvailableCounterPair,
+    ) -> Result<i32, AeronCError> {
+        // SAFETY: the caller guarantees the native command completes before timeout.
+        unsafe {
+            self.update_client_handler(
+                pair,
+                false,
+                stringify!(aeron_remove_available_counter_handler),
+                aeron_remove_available_counter_handler,
+            )
+        }
+    }
+
+    /// Adds a handler for unavailable counters.
+    /// The client retains the handler until cleanup, including when C returns an error.
+    ///
+    /// # Safety
+    /// The conductor must process this command before the driver timeout. Aeron C
+    /// leaves a pointer to a stack command queued on timeout. Use conductor invoker
+    /// mode for synchronous processing. Keep the client live throughout the call.
+    #[inline]
+    pub unsafe fn add_unavailable_counter_handler(
+        &self,
+        pair: &AeronUnavailableCounterPair,
+    ) -> Result<i32, AeronCError> {
+        // SAFETY: the caller guarantees the native command completes before timeout.
+        unsafe {
+            self.update_client_handler(
+                pair,
+                true,
+                stringify!(aeron_add_unavailable_counter_handler),
+                aeron_add_unavailable_counter_handler,
+            )
+        }
+    }
+
+    /// Removes a handler for unavailable counters.
+    /// Removal keeps Rust's retained handler alive until client cleanup.
+    ///
+    /// # Safety
+    /// The conductor must process this command before the driver timeout. Aeron C
+    /// leaves a pointer to a stack command queued on timeout. Use conductor invoker
+    /// mode for synchronous processing. Keep the client live throughout the call.
+    #[inline]
+    pub unsafe fn remove_unavailable_counter_handler(
+        &self,
+        pair: &AeronUnavailableCounterPair,
+    ) -> Result<i32, AeronCError> {
+        // SAFETY: the caller guarantees the native command completes before timeout.
+        unsafe {
+            self.update_client_handler(
+                pair,
+                false,
+                stringify!(aeron_remove_unavailable_counter_handler),
+                aeron_remove_unavailable_counter_handler,
+            )
+        }
+    }
+
+    /// Adds a handler for client close.
+    /// The client retains the handler until cleanup, including when C returns an error.
+    ///
+    /// # Safety
+    /// The conductor must process this command before the driver timeout. Aeron C
+    /// leaves a pointer to a stack command queued on timeout. Use conductor invoker
+    /// mode for synchronous processing. Keep the client live throughout the call.
+    #[inline]
+    pub unsafe fn add_close_handler(&self, pair: &AeronCloseClientPair) -> Result<i32, AeronCError> {
+        // SAFETY: the caller guarantees the native command completes before timeout.
+        unsafe { self.update_client_handler(pair, true, stringify!(aeron_add_close_handler), aeron_add_close_handler) }
+    }
+
+    /// Removes a handler for client close.
+    /// Removal keeps Rust's retained handler alive until client cleanup.
+    ///
+    /// # Safety
+    /// The conductor must process this command before the driver timeout. Aeron C
+    /// leaves a pointer to a stack command queued on timeout. Use conductor invoker
+    /// mode for synchronous processing. Keep the client live throughout the call.
+    #[inline]
+    pub unsafe fn remove_close_handler(&self, pair: &AeronCloseClientPair) -> Result<i32, AeronCError> {
+        // SAFETY: the caller guarantees the native command completes before timeout.
+        unsafe {
+            self.update_client_handler(
+                pair,
+                false,
+                stringify!(aeron_remove_close_handler),
+                aeron_remove_close_handler,
+            )
+        }
+    }
+}
+
+// SAFETY: The claim value stays inside its owner until the last handle drops.
+unsafe impl NativeResource for aeron_buffer_claim_t {
+    type Policy = LocalResource;
+    type Pointer = CachedPointer<Self, InlineResourceValue<Self>>;
+}
+
+// SAFETY: Copied header values stay inside their owner and have no native cleanup.
+unsafe impl NativeResource for aeron_header_values_t {
+    type Policy = LocalResource;
+    type Pointer = CachedPointer<Self, InlineResourceValue<Self>>;
+}
+
+// SAFETY: Native close frees builder entries without freeing the inline struct.
+unsafe impl NativeResource for aeron_uri_string_builder_t {
+    type Policy = LocalResource;
+    type Pointer = ReloadPointer<InlineResourceValue<Self>>;
+}
+
+// SAFETY: The owner supplies a stable parse address and closes native URI parameters first.
+unsafe impl NativeResource for aeron_uri_t {
+    type Policy = LocalResource;
+    type Pointer = ReloadPointer<InlineResourceValue<Self>>;
+}
+
 // code here is included in all modules and extends generated classes
 pub static AERON_IPC_STREAM: &std::ffi::CStr = c"aeron:ipc";
 
@@ -658,12 +840,12 @@ impl AeronSubscription {
         if image.is_null() {
             return None;
         }
-        let subscription = self.inner.owner().clone();
-        let resource = CResource::native_with_retained(
+        let resource = CResource::new(ResourceRef::new(ManagedCResource::with_pointer(
             image,
-            Box::new(|ctx| unsafe { aeron_image_release(*ctx) }),
-            |owner| owner.inline_value.0 = Some(subscription),
-        );
+            Some(Box::new(|ctx| unsafe { aeron_image_release(*ctx) })),
+            false,
+        )));
+        resource.add_handle_dependency(self);
         Some(AeronImage { inner: resource.into() })
     }
 
@@ -1019,11 +1201,11 @@ impl Drop for AeronUriStringBuilderStack {
 
 #[inline]
 fn with_uri_c_str<R>(value: &str, error_code: i32, call: impl FnOnce(&std::ffi::CStr) -> Result<R, AeronCError>) -> Result<R, AeronCError> {
-    if value.len() >= 2048 {
+    if value.len() >= 512 {
         let value = std::ffi::CString::new(value).map_err(|_| AeronCError::from_code(error_code))?;
         return call(&value);
     }
-    let mut buffer = std::mem::MaybeUninit::<[u8; 2048]>::uninit();
+    let mut buffer = std::mem::MaybeUninit::<[u8; 512]>::uninit();
     let pointer = buffer.as_mut_ptr().cast::<u8>();
     // SAFETY: the length check leaves room for the terminator. Only the copied
     // prefix and terminator are read, and C copies this text before returning.

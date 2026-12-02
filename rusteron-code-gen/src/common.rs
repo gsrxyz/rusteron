@@ -210,13 +210,6 @@ pub trait ResourcePointer<T: NativeResource>: resource_sealed::Pointer + Clone {
 pub trait ResourceValueStorage<T: NativeResource>: resource_sealed::ValueStorage + Default {
     const INLINE: bool;
     fn as_mut_ptr(&self) -> *mut T;
-    /// Initialize the storage in place. A panic leaves no owned fields initialized.
-    /// # Safety
-    /// `destination` must point to aligned, writable, uninitialized storage for one value.
-    #[inline]
-    unsafe fn initialize_at(destination: *mut Self) {
-        unsafe { destination.write(Self::default()) };
-    }
 }
 impl resource_sealed::ValueStorage for () {}
 impl<T: NativeResource> ResourceValueStorage<T> for () {
@@ -227,53 +220,24 @@ impl<T: NativeResource> ResourceValueStorage<T> for () {
 }
 
 #[doc(hidden)]
-pub struct InlineResourceValue<T: NativeResource, D = ()> {
-    value: std::cell::UnsafeCell<std::mem::MaybeUninit<T>>,
-    _retained: std::cell::UnsafeCell<D>,
-}
-impl<T: NativeResource, D> resource_sealed::ValueStorage for InlineResourceValue<T, D> {}
-impl<T: NativeResource, D: Default> Default for InlineResourceValue<T, D> {
+pub struct InlineResourceValue<T: NativeResource>(std::cell::UnsafeCell<std::mem::MaybeUninit<T>>);
+impl<T: NativeResource> resource_sealed::ValueStorage for InlineResourceValue<T> {}
+impl<T: NativeResource> Default for InlineResourceValue<T> {
     fn default() -> Self {
-        Self {
-            value: std::cell::UnsafeCell::new(std::mem::MaybeUninit::uninit()),
-            _retained: std::cell::UnsafeCell::new(D::default()),
-        }
+        Self(std::cell::UnsafeCell::new(std::mem::MaybeUninit::uninit()))
     }
 }
-impl<T: NativeResource, D: Default> ResourceValueStorage<T> for InlineResourceValue<T, D> {
+impl<T: NativeResource> ResourceValueStorage<T> for InlineResourceValue<T> {
     const INLINE: bool = true;
-    #[inline]
-    unsafe fn initialize_at(destination: *mut Self) {
-        // Default can panic. Finish it before writing any owned fields.
-        let retained = D::default();
-        // SAFETY: the caller supplies uninitialized storage. The native value's
-        // UnsafeCell<MaybeUninit<T>> permits uninitialized bytes and needs no write.
-        unsafe { std::ptr::addr_of_mut!((*destination)._retained).write(std::cell::UnsafeCell::new(retained)) };
-    }
     #[inline(always)]
     fn as_mut_ptr(&self) -> *mut T {
-        self.value.get().cast()
+        self.0.get().cast()
     }
 }
-// SAFETY: a shared native policy permits final cleanup on any thread. The owner
-// applies the same pointer access rules to inline values and separately boxed values.
-unsafe impl<T: NativeResource<Policy = SharedResource>, D: Send> Send for InlineResourceValue<T, D> {}
-// SAFETY: native access follows the wrapper's synchronization rules. Retained
-// values require both traits because cleanup can run on another thread.
-unsafe impl<T: NativeResource<Policy = SharedResource>, D: Send + Sync> Sync for InlineResourceValue<T, D> {}
-
-/// Retained data for an owner whose native allocation stays in C.
-#[doc(hidden)]
-#[derive(Default)]
-pub struct RetainedResourceValue<D>(D);
-impl<D> resource_sealed::ValueStorage for RetainedResourceValue<D> {}
-impl<T: NativeResource, D: Default> ResourceValueStorage<T> for RetainedResourceValue<D> {
-    const INLINE: bool = false;
-    #[inline]
-    fn as_mut_ptr(&self) -> *mut T {
-        std::ptr::null_mut()
-    }
-}
+// SAFETY: a shared native policy permits final cleanup on any thread.
+unsafe impl<T: NativeResource<Policy = SharedResource>> Send for InlineResourceValue<T> {}
+// SAFETY: native access follows the shared wrapper's synchronization rules.
+unsafe impl<T: NativeResource<Policy = SharedResource>> Sync for InlineResourceValue<T> {}
 
 /// Native operations can invalidate this allocation, so read shared state.
 #[doc(hidden)]
@@ -469,44 +433,13 @@ impl<T: NativeResource> CResource<T> {
     pub(crate) fn owned_value(value: T) -> Self {
         Self::owned_value_with_cleanup(value, None)
     }
-    #[inline]
-    #[allow(dead_code)]
-    pub(crate) fn native_with_retained(
-        resource: *mut T,
-        cleanup: CleanupBox<T>,
-        retain: impl FnOnce(&mut ManagedCResource<T>),
-    ) -> Self {
-        let allocation = ResourceRef::<ManagedCResource<T>>::new_uninit();
-        let destination = ResourceRef::as_ptr(&allocation)
-            .cast_mut()
-            .cast::<ManagedCResource<T>>();
-        // SAFETY: this fresh Arc has no aliases. Initialize all owner fields
-        // before converting it so a panic in retain runs native cleanup.
-        let owner = unsafe {
-            ManagedCResource::initialize_at(destination, resource, Some(cleanup), false);
-            allocation.assume_init()
-        };
-        // SAFETY: the Arc is unshared, with no references into its initialized data.
-        retain(unsafe { &mut *destination });
-        Self::new(owner)
-    }
-
     /// Native cleanup must leave the struct allocated. For inline storage, it must
     /// succeed without unwinding or retaining the struct pointer.
     #[inline]
     #[allow(dead_code)]
     pub(crate) fn owned_value_with_cleanup(value: T, cleanup: Option<CleanupBox<T>>) -> Self {
         if <<T::Pointer as ResourcePointer<T>>::Value as ResourceValueStorage<T>>::INLINE {
-            let allocation = ResourceRef::<ManagedCResource<T>>::new_uninit();
-            let destination = ResourceRef::as_ptr(&allocation)
-                .cast_mut()
-                .cast::<ManagedCResource<T>>();
-            // SAFETY: this fresh Arc has no aliases. Initialize the owner at its
-            // final address before creating references or storing the native value.
-            let owner = unsafe {
-                ManagedCResource::<T>::initialize_at(destination, std::ptr::null_mut(), cleanup, true);
-                allocation.assume_init()
-            };
+            let owner = ResourceRef::new(ManagedCResource::<T>::with_pointer(std::ptr::null_mut(), cleanup, true));
             let pointer = owner.inline_value.as_mut_ptr();
             // SAFETY: this allocation has its final address and is not yet shared.
             // Initialize the value before publishing its pointer to the owner.
@@ -880,41 +813,18 @@ impl<T: NativeResource> ManagedCResource<T> {
     }
 
     fn with_pointer(resource: *mut T, cleanup: Option<CleanupBox<T>>, cleanup_struct: bool) -> Self {
-        let mut value = std::mem::MaybeUninit::<Self>::uninit();
-        // SAFETY: initialize_at fills every field before assume_init.
-        unsafe {
-            Self::initialize_at(value.as_mut_ptr(), resource, cleanup, cleanup_struct);
-            value.assume_init()
-        }
-    }
-
-    #[inline]
-    unsafe fn initialize_at(
-        destination: *mut Self,
-        resource: *mut T,
-        cleanup: Option<CleanupBox<T>>,
-        cleanup_struct: bool,
-    ) {
-        let manual_close_required = cleanup.is_none() && !cleanup_struct;
-        // SAFETY: destination is writable, aligned, uninitialized storage.
-        // Initialize retained values first. If Default panics, no owned fields
-        // have been written, and the cleanup argument still drops on the stack.
-        // The remaining field constructors cannot panic.
-        unsafe {
-            <<T::Pointer as ResourcePointer<T>>::Value as ResourceValueStorage<T>>::initialize_at(
-                std::ptr::addr_of_mut!((*destination).inline_value),
-            );
-            std::ptr::addr_of_mut!((*destination).resource).write(std::sync::atomic::AtomicPtr::new(resource));
-            std::ptr::addr_of_mut!((*destination).cleanup).write(std::sync::Mutex::new(cleanup));
-            std::ptr::addr_of_mut!((*destination).cleanup_struct).write(cleanup_struct);
-            std::ptr::addr_of_mut!((*destination).manual_close_required).write(manual_close_required);
-            std::ptr::addr_of_mut!((*destination).close_already_called)
-                .write(std::sync::atomic::AtomicBool::new(false));
-            std::ptr::addr_of_mut!((*destination).resource_released).write(std::sync::atomic::AtomicBool::new(false));
-            std::ptr::addr_of_mut!((*destination).dependencies).write(std::sync::Mutex::new(Vec::new()));
-            std::ptr::addr_of_mut!((*destination).frozen).write(std::sync::atomic::AtomicBool::new(false));
-            std::ptr::addr_of_mut!((*destination).operation).write(std::sync::atomic::AtomicBool::new(false));
-            std::ptr::addr_of_mut!((*destination).started).write(std::sync::atomic::AtomicBool::new(false));
+        Self {
+            resource: std::sync::atomic::AtomicPtr::new(resource),
+            manual_close_required: cleanup.is_none() && !cleanup_struct,
+            cleanup: std::sync::Mutex::new(cleanup),
+            cleanup_struct,
+            close_already_called: std::sync::atomic::AtomicBool::new(false),
+            resource_released: std::sync::atomic::AtomicBool::new(false),
+            dependencies: std::sync::Mutex::new(Vec::new()),
+            frozen: std::sync::atomic::AtomicBool::new(false),
+            operation: std::sync::atomic::AtomicBool::new(false),
+            started: std::sync::atomic::AtomicBool::new(false),
+            inline_value: Default::default(),
         }
     }
 
@@ -2160,10 +2070,6 @@ impl ControlMode {
 pub(crate) mod test_alloc {
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
-    use std::env;
-    use std::fs::OpenOptions;
-    #[allow(unused_imports)]
-    use std::os::unix::fs::OpenOptionsExt;
     use std::sync::atomic::{AtomicIsize, Ordering};
 
     thread_local! {
@@ -2182,6 +2088,11 @@ pub(crate) mod test_alloc {
     /// Count allocations and reallocations on this thread, including temporary
     /// allocations freed before the callback returns. Other test threads do not count.
     pub fn assert_no_heap_allocation(callback: impl FnOnce()) {
+        assert_heap_allocations(0, callback);
+    }
+
+    /// Assert the exact number of allocation and reallocation calls on this thread.
+    pub fn assert_heap_allocations(expected: usize, callback: impl FnOnce()) {
         struct Restore(bool);
         impl Drop for Restore {
             fn drop(&mut self) {
@@ -2194,8 +2105,8 @@ pub(crate) mod test_alloc {
         drop(restore);
         assert_eq!(
             ALLOCATION_EVENTS.with(Cell::get) - before,
-            0,
-            "unexpected heap allocation"
+            expected,
+            "unexpected heap allocation count"
         );
     }
 
@@ -2203,6 +2114,24 @@ pub(crate) mod test_alloc {
     #[should_panic(expected = "unexpected heap allocation")]
     fn event_counter_detects_an_allocation_freed_inside_the_callback() {
         assert_no_heap_allocation(|| drop(std::hint::black_box(Box::new(42_u64))));
+    }
+
+    #[test]
+    fn event_counter_counts_allocations_and_reallocations_before_free() {
+        assert_heap_allocations(2, || {
+            let mut bytes = Vec::<u8>::with_capacity(1);
+            bytes.reserve_exact(16);
+            drop(std::hint::black_box(bytes));
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "unexpected heap allocation count")]
+    fn event_counter_rejects_one_extra_temporary_allocation() {
+        assert_heap_allocations(1, || {
+            drop(std::hint::black_box(Box::new(1_u64)));
+            drop(std::hint::black_box(Box::new(2_u64)));
+        });
     }
 
     /// A global allocator that tracks the net allocation count.
@@ -2249,63 +2178,6 @@ pub(crate) mod test_alloc {
     /// Returns the current number of net allocations
     pub fn current_allocs() -> isize {
         GLOBAL.current()
-    }
-
-    /// Asserts that no allocations occur within the provided closure.
-    /// A file lock serializes access across threads and tests.
-    pub fn assert_no_allocation<F: FnOnce()>(f: F) {
-        let tmp = env::temp_dir().join("rusteron_allocation.lck");
-
-        #[cfg(unix)]
-        let file = {
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .mode(0o600)
-                .open(&tmp)
-                .expect("Failed to open allocation lock file")
-        };
-        #[cfg(not(unix))]
-        let file = {
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .open(&tmp)
-                .expect("Failed to open allocation lock file")
-        };
-
-        let mut lock = fd_lock::RwLock::new(file);
-        let lock = lock.write().expect("Failed to acquire file lock");
-
-        // Background threads from earlier #[serial] tests (driver/conductor shutdown,
-        // captured log buffers) can allocate or free during our window and produce
-        // spurious deltas. Take the baseline only once the global count is stable.
-        let mut before = current_allocs();
-        let settle_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        loop {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            let now = current_allocs();
-            if now == before || std::time::Instant::now() > settle_deadline {
-                before = now;
-                break;
-            }
-            before = now;
-        }
-
-        f();
-        let after = current_allocs();
-        let diff = (after - before).abs();
-        assert!(
-            diff < 50,
-            "Expected no allocation leak, but alloc count changed from {} to {} (diff {})",
-            before,
-            after,
-            diff
-        );
-
-        drop(lock)
     }
 }
 
@@ -3178,32 +3050,22 @@ mod coallocated_storage_tests {
     }
 
     struct ReloadedValue(std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>);
-    struct RetainedValue(std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>);
-    // SAFETY: this test owns the value and retains its data in the same allocation.
+    // SAFETY: this test owns the inline value and permits pointer invalidation.
     unsafe impl NativeResource for ReloadedValue {
         type Policy = LocalResource;
-        type Pointer = ReloadPointer<InlineResourceValue<Self, Option<RetainedValue>>>;
+        type Pointer = ReloadPointer<InlineResourceValue<Self>>;
     }
     impl Drop for ReloadedValue {
         fn drop(&mut self) {
             self.0.borrow_mut().push("native");
         }
     }
-    impl Drop for RetainedValue {
-        fn drop(&mut self) {
-            self.0.borrow_mut().push("retained");
-        }
-    }
 
     #[test]
-    fn inline_retained_data_outlives_native_drop_and_reloaded_clones_observe_owner_state() {
+    fn reloaded_inline_clones_observe_owner_state() {
         let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let value = CResource::owned_value(ReloadedValue(events.clone()));
         let pointer = value.get();
-        // SAFETY: the owner is not shared yet and this field has no other references.
-        unsafe {
-            *value.0.inline_value._retained.get() = Some(RetainedValue(events.clone()));
-        }
         let copy = Box::new(value.clone());
         value.0.set_resource(std::ptr::null_mut());
         assert!(value.get().is_null());
@@ -3213,7 +3075,7 @@ mod coallocated_storage_tests {
         assert!(events.borrow().is_empty());
         assert_eq!(copy.get(), pointer);
         drop(copy);
-        assert_eq!(&*events.borrow(), &["native", "retained"]);
+        assert_eq!(&*events.borrow(), &["native"]);
     }
 
     #[test]
@@ -3251,43 +3113,6 @@ mod coallocated_storage_tests {
             assert_eq!(cleanups.load(Ordering::Relaxed), 1);
             assert_eq!(drops.load(Ordering::Relaxed), 1);
         }
-    }
-
-    #[test]
-    fn retained_default_panic_drops_native_value_and_cleanup_capture() {
-        struct Panics;
-        impl Default for Panics {
-            fn default() -> Self {
-                panic!("retained default");
-            }
-        }
-        struct Tracked(std::rc::Rc<std::cell::Cell<usize>>);
-        impl Drop for Tracked {
-            fn drop(&mut self) {
-                self.0.set(self.0.get() + 1);
-            }
-        }
-        // SAFETY: this local test value has no native calls or shared access.
-        unsafe impl NativeResource for Tracked {
-            type Policy = LocalResource;
-            type Pointer = ReloadPointer<InlineResourceValue<Self, Panics>>;
-        }
-        let drops = std::rc::Rc::new(std::cell::Cell::new(0));
-        let captured = std::rc::Rc::new(());
-        let weak = std::rc::Rc::downgrade(&captured);
-        let value = Tracked(drops.clone());
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            CResource::owned_value_with_cleanup(
-                value,
-                Some(Box::new(move |_| {
-                    let _ = &captured;
-                    0
-                })),
-            )
-        }));
-        assert!(result.is_err());
-        assert_eq!(drops.get(), 1);
-        assert!(weak.upgrade().is_none());
     }
 
     #[test]
@@ -3487,7 +3312,7 @@ mod direct_dependency_tests {
     }
 
     #[test]
-    fn retained_native_data_drops_after_cleanup_even_when_retention_panics() {
+    fn native_cleanup_precedes_parent_dependencies_on_drop_and_unwind() {
         struct Parent(std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>);
         impl Drop for Parent {
             fn drop(&mut self) {
@@ -3498,30 +3323,29 @@ mod direct_dependency_tests {
         // SAFETY: this local test allocation has no concurrent access.
         unsafe impl NativeResource for Native {
             type Policy = LocalResource;
-            type Pointer = ReloadPointer<RetainedResourceValue<Option<Parent>>>;
+            type Pointer = ReloadPointer;
         }
         for panic in [false, true] {
             let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
             let native_events = events.clone();
             let parent = Parent(events.clone());
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let value = CResource::native_with_retained(
+                let value = CResource::new(Arc::new(ManagedCResource::with_pointer(
                     Box::into_raw(Box::new(Native)),
-                    Box::new(move |pointer| {
+                    Some(Box::new(move |pointer| {
                         native_events.borrow_mut().push("native");
                         // SAFETY: this closure owns the test allocation and runs once.
                         unsafe {
                             drop(Box::from_raw(*pointer));
                         }
                         0
-                    }),
-                    |owner| {
-                        owner.inline_value.0 = Some(parent);
-                        if panic {
-                            panic!("retention failed");
-                        }
-                    },
-                );
+                    })),
+                    false,
+                )));
+                value.add_dependency(parent);
+                if panic {
+                    panic!("after retaining parent");
+                }
                 let remaining = value.clone();
                 drop(value);
                 assert!(events.borrow().is_empty());

@@ -80,7 +80,7 @@ fn credentials_buffers_are_freed_by_native_callback_and_supplier_replacement_is_
 }
 
 #[test]
-fn static_credential_views_reuse_storage_until_context_drop() {
+fn static_credentials_copy_input_and_survive_context_replacement() {
     let mut context = AeronArchiveContext::new().unwrap();
     let mut bytes = vec![1, 0, 0xff];
     context.set_credentials(&bytes).unwrap();
@@ -90,24 +90,18 @@ fn static_credential_views_reuse_storage_until_context_drop() {
         .inner
         .as_owned()
         .unwrap()
-        .get_dependency::<Rc<StaticArchiveCredentials>>()
+        .get_dependency::<Handler<ArchiveCredentialsState<StaticArchiveCredentials>>>()
         .unwrap();
-    let lifetime = Rc::downgrade(&state);
+    let lifetime = Rc::downgrade(&state.inner);
     let supplier = context.credentials_supplier();
     let first = supplier.encoded_credentials().unwrap();
     let second = supplier.encoded_credentials().unwrap();
-    assert_eq!(first.get_inner(), second.get_inner());
     // SAFETY: both credential views borrow the live context, which owns their buffers.
     unsafe {
         assert_eq!(
             std::slice::from_raw_parts((*first.get_inner()).data.cast::<u8>(), 3),
             &[1, 0, 0xff]
         );
-    }
-    for _ in 0..100 {
-        // SAFETY: C can return a static response repeatedly. The context owns its bytes.
-        unsafe { aeron_archive_credentials_supplier_on_free(supplier.get_inner(), first.get_inner()) };
-        assert_eq!(supplier.encoded_credentials().unwrap().get_inner(), first.get_inner());
     }
     // Retain the dependency as an archive connection does.
     let snapshot = AeronArchiveContext::new().unwrap();
@@ -127,6 +121,7 @@ fn static_credential_views_reuse_storage_until_context_drop() {
             std::slice::from_raw_parts((*encoded).data.cast::<u8>(), 3),
             &[1, 0, 0xff]
         );
+        aeron_archive_credentials_supplier_on_free(&raw mut old_supplier, encoded);
     }
     assert!(lifetime.upgrade().is_some());
     drop(snapshot);
@@ -200,13 +195,15 @@ fn static_credentials_challenge_and_free_match_dynamic_supplier_validation() {
             }
             aeron_archive_credentials_supplier_on_free(pointer, encoded);
             aeron_archive_credentials_supplier_on_free(pointer, std::ptr::null_mut());
-            assert_eq!(aeron_archive_credentials_supplier_encoded_credentials(pointer), encoded);
+            let next = aeron_archive_credentials_supplier_encoded_credentials(pointer);
+            assert!(!next.is_null());
+            aeron_archive_credentials_supplier_on_free(pointer, next);
         }
     }
 }
 
 #[test]
-fn dynamic_credentials_keep_capacity_and_recycle_only_freed_descriptors() {
+fn dynamic_credentials_keep_capacity_and_live_responses_until_free() {
     struct VariableCredentials(usize);
     impl AeronArchiveCredentials for VariableCredentials {
         fn encoded_credentials(&mut self) -> Vec<u8> {
@@ -237,25 +234,19 @@ fn dynamic_credentials_keep_capacity_and_recycle_only_freed_descriptors() {
         assert_eq!(*(*first).data.cast::<u8>(), 1);
         assert_eq!(*(*second).data.cast::<u8>(), 2);
         aeron_archive_credentials_supplier_on_free(pointer, first);
-        assert!(state.borrow().recycled.as_ref().unwrap()._data.is_empty());
-        assert_eq!(state.borrow().recycled.as_ref().unwrap()._data.capacity(), 0);
+        assert_eq!(state.borrow().allocations.len(), 1);
         let third = aeron_archive_credentials_supplier_encoded_credentials(pointer);
-        assert_eq!(first, third);
         assert_ne!(second, third);
         assert_eq!(*(*second).data.cast::<u8>(), 2);
         assert_eq!(*(*third).data.cast::<u8>(), 3);
         aeron_archive_credentials_supplier_on_free(pointer, third);
         aeron_archive_credentials_supplier_on_free(pointer, second);
         assert!(state.borrow().allocations.is_empty());
-        assert!(state.borrow().recycled.is_some());
-        // A freed descriptor that was evicted from the cache is ignored.
-        aeron_archive_credentials_supplier_on_free(pointer, third);
-        assert!(state.borrow().allocations.is_empty());
     }
 }
 
 #[test]
-fn empty_dynamic_responses_allocate_no_rust_storage_after_first_free() {
+fn empty_dynamic_responses_have_valid_descriptors() {
     struct Empty;
     impl AeronArchiveCredentials for Empty {
         fn encoded_credentials(&mut self) -> Vec<u8> {
@@ -276,9 +267,5 @@ fn empty_dynamic_responses_allocate_no_rust_storage_after_first_free() {
         }
     };
     call();
-    crate::test_alloc::assert_no_heap_allocation(|| {
-        for _ in 0..100 {
-            call();
-        }
-    });
+    call();
 }

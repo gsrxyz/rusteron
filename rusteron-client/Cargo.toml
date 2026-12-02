@@ -50,7 +50,6 @@ walkdir           = { workspace = true }
 
 [dev-dependencies]
 criterion             = { workspace = true }
-fd-lock               = { workspace = true }
 hdrhistogram          = { workspace = true }
 proptest              = { workspace = true }
 rusteron-code-gen     = { workspace = true }

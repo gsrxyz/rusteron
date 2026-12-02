@@ -2,6 +2,20 @@
 use super::*;
 
 #[test]
+fn low_level_parameter_owners_do_not_reserve_builder_input_storage() {
+    type Native = aeron_archive_replication_params_t;
+    type Storage = <<Native as NativeResource>::Pointer as ResourcePointer<Native>>::Value;
+    assert_eq!(std::mem::size_of::<Storage>(), std::mem::size_of::<Native>());
+    crate::test_alloc::assert_heap_allocations(1, || {
+        // SAFETY: this test only allocates and drops the storage without calling native methods.
+        std::hint::black_box(unsafe { AeronArchiveReplicationParams::new_zeroed_on_heap() });
+    });
+    crate::test_alloc::assert_heap_allocations(4, || {
+        std::hint::black_box(AeronArchiveReplicationParams::builder().build().unwrap());
+    });
+}
+
+#[test]
 #[cfg_attr(feature = "backtrace", ignore = "backtrace allocates on each AeronCError")]
 fn source_identity_errors_do_not_allocate_on_the_rust_heap() -> Result<(), Box<dyn std::error::Error>> {
     let driver = rusteron_media_driver::testing::EmbeddedDriver::launch()?;

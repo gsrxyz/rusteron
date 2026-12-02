@@ -27,26 +27,14 @@ results. The project's original benchmarks and regression tests remain.
 | --- | --- | --- |
 | Retain the shared callback allocation directly | Archive handler replacement p50 takes 19.9% to 22.7% less time; two Rust allocations become one | Existing retained setters; C still registers the handler's mutex address |
 | Copy fresh context dependencies directly into their destination | Four- and eight-dependency p50 takes 21.5% to 24.6% less time; six Rust allocations become four | Existing persistent context setter; one-dependency p50 takes 8.0% to 9.6% less time; one repeat p99 regresses |
-| Store Archive proxy parents inside its owner | Create and delete p50 takes 18.9% to 20.1% less time; two Rust allocations become one | Existing proxy API; includes removing a temporary context Arc clone and drop; no general IPC gain |
 | Retain named persistent parents directly | Warm client replacement p50 takes 35.8% to 39.8% less time; one Rust allocation becomes zero | Existing persistent subscription setters; snapshot assignment also removes one Rust allocation; initial dependency-vector allocation remains |
-| Keep copied header values inside their Arc | 32-byte p50 takes 20.7% to 22.8% less time; two Rust allocations become one | Existing default owner created per native header copy; all payloads take 15.6% to 22.8% less p50 time |
-| Keep retained image data inside an owner initialized in place | Lookup and release p50 takes 19.7% to 19.9% less time in the first repeat; two Rust allocations become one | Existing indexed and session-id owning APIs; cached image polling is unchanged |
 | Retain parent handle allocations directly | Proxy create and delete p50 takes 14.2% to 14.8% less time in the first repeat; four Rust allocations become two | Existing APIs and typed dependency lookup; dependency records grow by eight bytes |
-| Initialize shared owners inside their Arc | 32-byte shared-claim p50 takes 9.0% to 13.1% less time; four 32-byte stack loads disappear from the static claim constructor | Existing claim API; native C claims and commits; no general RTT or throughput gain |
-| Keep URI builders and owned URIs in one allocation | Empty builder p50 takes 12.5% to 16.4% less time; two Rust allocations become one | Existing APIs; 32-byte owned IPC URI p50 takes 9.8% to 16.1% less time; configured and UDP cases have limits |
 | Remove builder String clearing and use native NUL termination | 4 KiB-capacity p50 takes 15.1% to 27.4% less time; 64 KiB takes 80.8% to 86.4% less | Existing String methods; native C formats; UTF-8 validation remains; zero Rust allocations in both paths |
-| Pack owned replication parameters and inputs | Default request p50 takes 39.2% to 42.1% less time; five Rust allocations become one | Existing owned builder; native C encodes and publishes; low-level owners reserve 112 extra bytes |
 | Reuse String capacity in native text getters | ASCII context-copy p50 takes 17.3% to 40.2% less time; one Rust allocation becomes zero | Additive destination APIs; Unicode validation still runs; capacity must fit |
-| Keep owned replay parameters in one allocation | Request p50 takes 4.4% to 20.3% less time; two Rust allocations become one | Existing owned builder and clone behavior; ordinary and bounded native replay calls |
-| Keep shared claims in one allocation | Confirmation p50 takes 3.6% to 21.8% less time; two Rust allocations become one | Existing shared claims constructed per attempt; native C still claims, commits and aborts |
 | Use Acquire and Release for URI reinitialization | Repeated empty init p50 takes 9.0% to 16.4% less time; two x86-64 atomic exchanges removed | Existing methods; no general parse or fresh-constructor gain is claimed |
 | Retain replication text capacity | Four-field resized request p50 takes 18.0% to 34.8% less time in confirmation; four Rust allocations become zero | Existing setters; replacements fit retained capacity; native C encodes every request |
-| Extend URI text stack storage to 2048 bytes | 1408-byte setter p50 takes 7.7% to 8.7% less time; one Rust allocation becomes zero | Existing setters and removal; adds 1536 stack bytes; longer input retains the heap fallback |
 | Keep dynamic credential vector capacity | Spare-capacity response p50 takes 23.7% to 68.1% less time in the isolated change | Existing dynamic API; one shrink reallocation removed; live responses retain spare capacity |
-| Reuse one freed dynamic response descriptor | Empty response p50 takes 32.2% to 39.8% less time than the vector-only control; one allocator call becomes zero after warmup | Existing dynamic API; free releases response bytes; combined spare-capacity p50 takes 30.9% to 72.5% less time |
 | Borrow fragment assembler delegates | Create, deliver and delete p50 takes 13.5% to 14.3% less time; one Rust allocation becomes zero for a stateful delegate | Additive constructor on all four assembler types; no steady-poll or RTT gain claimed |
-| Reuse immutable archive credentials | Native getter p50 takes 78.9% to 95.3% less time across direct-free and retained-response cases | Existing static credentials API; two Rust response allocations become zero |
-| Retain replication strings and descriptor together | Default owned request p50 takes 32.3% to 33.9% less time; five Rust allocations removed | Existing owned builder; large four-field gains are small and some tails regress |
 | Borrow replication parameters from a reusable builder | Four-field request p50 takes 52.6% to 78.0% less time; 14 Rust allocations become zero per request | New `with_params`; numeric fields change each request; initial builder strings remain allocated |
 | Remove Archive error String clearing | Empty poll p50 takes 42.9% to 46.6% less time with 4 KiB capacity and 96.8% to 96.9% less at 64 KiB | Existing String API; native C polls and formats; zero Rust allocations in both paths |
 | Replace scalar NUL scans in generated String output | URI builder p50 takes 61.4% to 65.7% less time at 1,408-byte aliases and ordinary or 4 KiB capacity | Existing String methods; bounded library scan; native C formatting retained |
@@ -55,7 +43,7 @@ results. The project's original benchmarks and regression tests remain.
 | Build Archive replay parameters inline | Request construction and native publication p50 takes 60.1% to 61.1% less time at 32-byte channel lengths; two Rust allocations become zero | New `build_inline`; constructing parameters for each request; 19.2% to 20.1% less time at 1,408-byte channels |
 | Own a URI builder inline | Empty initialization and drop p50 takes 33.0% to 35.7% less time; configured builders take 8.6% to 12.9% less time | New `AeronUriStringBuilderStack`; two Rust allocations removed; native entry allocations remain |
 | Use a local replaceable reserved-value slot | 32-byte offer p50 takes 56.4% to 59.9% less time; same-publication throughput rises 218.7% to 235.0% at 32 and 256 bytes | New local slot; shared slot remains available; p99.99 results are mixed |
-| Convert short URI text on the stack | Setter p50 takes 8.7% to 17.8% less time; one Rust allocation becomes zero below 512 bytes in the original trials | Existing text setters and removal; the extension above raises the stack limit to 2048 bytes |
+| Convert short URI text on the stack | Setter p50 takes 8.7% to 17.8% less time; one Rust allocation becomes zero below 512 bytes in the original trials | Existing text setters and removal; inputs of 512 bytes or more use the heap fallback |
 | Scope a retained image lookup to a closure | Lookup plus one native image poll takes 67.3% to 74.0% less p50 time; two Rust allocations become zero | New indexed and session-id APIs; cached owned image polling already has no allocation |
 | Fill a native claim in place | 32-byte p50 takes 22.3% to 34.7% less time; same-publication throughput rises 177.1% to 187.4% | New `try_claim_with`; 1,408-byte exclusive micro p50 regresses 0.9% to 1.9%; RTT is mixed |
 | Reuse prepared native vectors | 1.2% to 20.9% lower p50 batch means; 71% to 80% more 32-byte IPC messages/s | Additive API; 1,408-byte throughput regressions are listed below |
@@ -68,6 +56,60 @@ results. The project's original benchmarks and regression tests remain.
 The report uses less time for latency changes and more messages per second for
 throughput changes. Additive APIs require callers to choose them. Existing API
 measurements apply without a call-site change.
+
+## Complexity review
+
+[Aeron PR 2210](https://github.com/aeron-io/aeron/pull/2210#issuecomment-6444977783)
+was rejected because the benefit did not justify the complexity. A percentage
+improvement in a constructor or authentication callback does not establish an
+improvement in publication or polling latency.
+
+| Change reviewed | Decision | Reason |
+| --- | --- | --- |
+| Initialize Arc owners with raw field writes | Removed | The reported claim-construction gain was 9.0% to 13.1%, with no general RTT or throughput gain. Ordinary struct initialization removes the raw Arc conversion and per-field initialization contract. |
+| Put proxy parents and image subscriptions in special owner fields | Removed | The roughly 20% gains applied to construction and lookup. Both now use the existing dependency list instead of a second retention mechanism. |
+| Cache one freed credential descriptor | Removed | The 32.2% to 39.8% gain applied to empty authentication responses. The cache added ownership states outside the message path. |
+| Register separate immutable credential callbacks | Removed | The 78.9% to 95.3% gain applied to credential callbacks during connection setup. Fixed credentials now use the same supplier, validation and cleanup as dynamic credentials. |
+| Increase URI scratch storage from 512 to 2048 bytes | Removed | The 7.7% to 8.7% long-input gain required another 1536 stack bytes per call. Long inputs use the existing heap fallback. |
+| Share native claims and copied headers with their owner allocation | Kept, simplified | One storage implementation removes a Rust allocation from each owning claim or header copy. Ordinary Arc initialization keeps the same allocation count without manual owner initialization. |
+| Retain existing callback and parent allocations directly | Kept | One implementation applies to generated retained setters and dependency lists. It removes a redundant Arc allocation per retained dependency and preserves typed lookup and cleanup order. |
+| Scoped claims, images and borrowed parameters | Kept | Borrowed storage removes per-call owner allocations. These APIs call the existing C bindings and keep their lifetime restrictions in Rust types. |
+| String reuse, native buffer scans and fixed C strings | Kept | These remove allocation, clearing or decoding work without a new ownership mechanism. |
+
+Shared claims, copied header values, replay parameters and URI values still use
+one Rust allocation for the owner and native value. Their prior construction
+percentages have been withdrawn because owner initialization changed. The
+allocation tests still check this count. Proxy and image owners again allocate
+a dependency vector. No new latency result is claimed for the simplified code.
+
+## Changes after the codegen review
+
+Archive proxy construction and native storage policies now live in handwritten
+custom code. The generic generator discovers those implementations from their
+syntax. It no longer embeds Archive parent types or replication input layouts.
+Proxy parents use the ordinary dependency list.
+
+Low-level replication owners no longer reserve 112 bytes for builder inputs.
+Owned builders retain a separate input descriptor through ordinary dependencies.
+Allocation regression tests count one Rust allocation for low-level heap storage
+and four for a default owned builder. The packed builder previously used one.
+The scoped `with_params` path still borrows a reusable builder without a Rust
+params owner. The old packed-owner timings do not describe the current builder.
+
+Scalar counter getters now initialize their output values. No isolated measurement
+justified their six-function `MaybeUninit` exception. Error types are selected
+before token generation, and async parent selection uses native argument metadata.
+
+Generated allocation tests count allocations and reallocations on the calling
+thread, including allocations freed before return. They no longer use the global
+net-allocation helper or its tolerance of 49 outstanding allocations.
+
+Client handler add/remove methods require `unsafe` because native timeout can
+leave a pointer to a stack command queued. Add methods retain callback state before
+submission, including failed calls. These changes do not modify Aeron C.
+
+No new latency measurements were taken for these refactors. The retained timings
+above are historical measurements with the limits stated at the start.
 
 ## Latest allocation changes
 
@@ -212,28 +254,33 @@ throughput regressions. No ReplayMerge or descriptor performance gain is claimed
 | Make cross-language ThinLTO the default | Throughput fell at all three payload sizes; RTT changes were mixed | Removed |
 | Initialize only populated native vectors | Static gains accompanied a default two-part regression of 24.375 to 44.718 ns | Removed |
 | Compute header position in Rust | Replaced the existing C getter | Removed as outside scope |
+| Pack replication inputs into all low-level owners | Default request p50 took 39.2% to 42.1% less time, but every low-level owner reserved 112 extra bytes | Removed after review; owned builders use ordinary dependencies and scoped requests retain `with_params` |
 
 ## Validation
 
-The final implementation passed these checks before artifact cleanup.
+The implementation passed these checks after the codegen and complexity reviews.
 
 | Check | Result |
 | --- | --- |
-| Workspace tests | 1480 passed, 0 failed, 45 ignored |
+| Workspace tests | 1492 passed, 0 failed, 45 ignored |
+| Static client and Archive unit tests | 645 passed, 0 failed, 9 ignored |
 | Snapshot filter | 7 passed |
-| Static client and Archive Clippy | Passed with warnings denied |
-| Archive logging feature check and workspace formatting | Passed |
-| Native C AddressSanitizer | 7 passed |
-| Valgrind | 15 passed, no errors or definite or possible leaks |
-| Miri Stacked Borrows | 37 passed |
-| Miri Tree Borrows | 37 passed |
+| Static workspace Clippy, all targets | Passed with the two existing test lints below allowed |
+| Static client and Archive with `log-c-bindings` | Passed `cargo check` |
+| Workspace formatting and whitespace checks | Passed |
+| Valgrind parameter-owner tests | 2 passed, no unsuppressed errors or definite or possible leaks |
+| Miri Stacked Borrows, inline storage and dependency lifetimes | 12 passed |
+| Miri Tree Borrows, inline storage | 4 passed |
 
-ASAN disabled leak detection. Miri checked Rust ownership without executing C.
-Cleanup removes experimental code and leaves the implementation unchanged.
+Workspace tests used `AERON_DIR=/tmp/rusteron-complexity-aeron-` to keep concurrent
+drivers off the 128 MiB `/dev/shm` mount. Static tests used a separate directory.
+Valgrind used the existing `valgrind.supp` file for Rust runtime allocations.
+Miri checked Rust ownership without executing C. AddressSanitizer was not rerun
+after this refactor.
 
-After cleanup, `AERON_DIR=/tmp/rusteron-cleanup-aeron- cargo test --workspace`
-passed 1480 tests with 45 ignored. The first run with the default directory failed
-two Archive tests when concurrent drivers exhausted the 128 MiB `/dev/shm` mount.
-The rerun used disk storage without changing the tests' assertions.
-All six original client benchmarks passed `cargo check` with the `static` feature.
-Workspace formatting and the staged whitespace check also passed.
+Strict workspace Clippy stops on two pre-existing test warnings.
+`rusteron-client/tests/getter_strings.rs` triggers `manual_c_str_literals`.
+`rusteron-archive/tests/soundness_regression.rs` triggers `type_complexity`.
+The complete run used `-D warnings` with those two lints allowed. Neither test
+changed in this refactor. Cargo also reports the existing unused `release`
+manifest key.

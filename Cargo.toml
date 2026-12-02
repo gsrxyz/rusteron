@@ -17,7 +17,6 @@ cmake           = "0.1"
 criterion       = "0.8"
 ctrlc           = "3.5"
 dunce           = "1.0"
-fd-lock         = "4.0"
 flate2          = { version = "1.1" }
 hdrhistogram    = "7.6"
 itertools       = "0.15"

@@ -26,7 +26,7 @@ fn text_getters_reuse_storage_and_copy_before_native_changes() {
     output.push_str("stale");
     builder.get_into(c"missing", &mut output);
     assert!(output.is_empty());
-    let invalid = std::ffi::CStr::from_bytes_with_nul(b"invalid\xff\0").unwrap();
+    let invalid = c"invalid\xff";
     context.set_dir(invalid).unwrap();
     builder.put(c"alias", invalid).unwrap();
     for uri in [false, true] {

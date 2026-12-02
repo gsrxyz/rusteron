@@ -359,6 +359,7 @@ pub struct ReturnType {
     original: Arg,
     local_callbacks: bool,
     owned_strings: bool,
+    error_type: TokenStream,
     wrappers: BTreeMap<String, CWrapper>,
 }
 
@@ -368,8 +369,14 @@ impl ReturnType {
             original: original_c_type,
             local_callbacks: false,
             owned_strings: false,
+            error_type: quote! { AeronCError },
             wrappers,
         }
+    }
+
+    pub fn with_error_type(mut self, error_type: TokenStream) -> Self {
+        self.error_type = error_type;
+        self
     }
 
     pub fn with_local_callbacks(mut self, enabled: bool) -> Self {
@@ -455,7 +462,8 @@ impl ReturnType {
             return quote! { #new_type<Inline<#native>> };
         }
         if convert_errors && self.original.is_c_raw_int() {
-            return quote! { Result<i32, AeronCError> };
+            let error_type = &self.error_type;
+            return quote! { Result<i32, #error_type> };
         }
         if self.original.is_c_string() {
             if self.owned_strings {
@@ -535,6 +543,7 @@ impl ReturnType {
     }
 
     pub fn handle_c_to_rs_return(&self, result: TokenStream, convert_errors: bool, use_self: bool) -> TokenStream {
+        let error_type = &self.error_type;
         if let ArgProcessing::StringWithLength(args) = &self.original.processing {
             if !self.original.is_c_string_any() {
                 return quote! {};
@@ -584,7 +593,7 @@ impl ReturnType {
         if convert_errors && self.original.is_c_raw_int() {
             quote! {
                 if result < 0 {
-                    return Err(AeronCError::from_code(result));
+                    return Err(#error_type::from_code(result));
                 } else {
                     return Ok(result)
                 }
@@ -803,6 +812,8 @@ pub struct CWrapper {
     pub docs: BTreeSet<String>,
     /// Rust method names replaced by handwritten code or explicit override metadata.
     pub skipped_methods: BTreeSet<String>,
+    /// A handwritten NativeResource implementation selects this type's storage.
+    pub custom_resource: bool,
     /// The C struct is forward-declared only (bindgen's `_unused: [u8; 0]`), directly or via a
     /// typedef. bindgen derives no `Copy`/`Clone` for it, and copying one by value copies nothing
     pub opaque: bool,
@@ -841,7 +852,33 @@ pub fn parse_custom_methods(src: &str) -> HashMap<String, BTreeSet<String>> {
     result
 }
 
+/// Native storage supplied by handwritten code, keyed by its parsed self type.
+pub(crate) fn parse_custom_resources(src: &str) -> BTreeSet<String> {
+    syn::parse_file(src)
+        .expect("invalid custom resource code")
+        .items
+        .into_iter()
+        .filter_map(|item| {
+            let Item::Impl(item) = item else { return None };
+            let (path, _) = item.trait_?;
+            if path.segments.last()?.ident != "NativeResource" {
+                return None;
+            }
+            let Type::Path(ty) = *item.self_ty else { return None };
+            Some(ty.path.segments.last()?.ident.to_string())
+        })
+        .collect()
+}
+
 impl CWrapper {
+    pub(crate) fn method_error_type(&self) -> TokenStream {
+        if self.type_name == "aeron_archive_t" {
+            quote! { AeronArchiveError }
+        } else {
+            quote! { AeronCError }
+        }
+    }
+
     /// Unknown value types can hide pointers in unions, aliases or arrays.
     /// Only recognise scalar types and aggregates that we can inspect.
     fn type_borrows_native_storage(&self, ty: &Type, wrappers: &BTreeMap<String, CWrapper>) -> bool {
@@ -991,6 +1028,7 @@ impl CWrapper {
         closure_handlers: &Vec<CHandler>,
         ref_getters: &mut Vec<TokenStream>,
     ) -> Vec<TokenStream> {
+        let error_type = self.method_error_type();
         self.methods
             .iter()
             .filter(|m| !m.arguments.iter().any(|arg| arg.is_double_mut_pointer()))
@@ -1002,7 +1040,7 @@ impl CWrapper {
             .filter(|m| !m.fn_name.contains("_get_and_own_"))
             .map(|method| {
 
-                let return_type_helper = ReturnType::new(method.return_type.clone(), wrappers.clone());
+                let return_type_helper = ReturnType::new(method.return_type.clone(), wrappers.clone()).with_error_type(error_type.clone());
                 let mut return_type = return_type_helper.get_new_return_type(true, false);
                 let returns_text = return_type.to_string() == "& str";
                 let string_view = crate::string_views::method(&self.type_name, method);
@@ -1060,7 +1098,7 @@ impl CWrapper {
                 let mut converter = return_type_helper.handle_c_to_rs_return(quote! { result }, true, false);
                 // The prefix-length check returns an error, so the plain C value is wrapped
                 if method.arguments.iter().any(|a| crate::arg_classifier::prefix_limit(&method.fn_name, &a.name).is_some()) {
-                    return_type = quote! { Result<#return_type, AeronCError> };
+                    return_type = quote! { Result<#return_type, #error_type> };
                     converter = quote! { Ok(#converter) };
                 }
 
@@ -1079,7 +1117,7 @@ impl CWrapper {
                     // once the vendored Aeron clears `owns_idle_strategy` in that setter
                     quote! {
                         if self.inner.as_owned().is_none() {
-                            return Err(AeronCError::with_message(-1, "a borrowed wrapper cannot retain a callback"));
+                            return Err(#error_type::with_message(-1, "a borrowed wrapper cannot retain a callback"));
                         }
                         #replacement_check
                         let #name = #name.map(SharedHandler::new_shared);
@@ -1099,10 +1137,10 @@ impl CWrapper {
                         snake_to_pascal_case(&arg.c_type)
                     ))
                     .expect("Invalid class name in wrapper");
-                    return_type = quote! { Result<Option<SharedHandler<#new_type>>, AeronCError> };
+                    return_type = quote! { Result<Option<SharedHandler<#new_type>>, #error_type> };
                     converter = quote! {
                         if result < 0 {
-                            return Err(AeronCError::from_code(result));
+                            return Err(#error_type::from_code(result));
                         } else {
                             return Ok(#name);
                         }
@@ -1177,33 +1215,11 @@ impl CWrapper {
 
 
 
-                let mut register_handlers = if uses_self && !retained_handler_registrations.is_empty() {
+                let register_handlers = if uses_self && !retained_handler_registrations.is_empty() {
                     quote! { #(#retained_handler_registrations)* }
                 } else {
                     quote! {}
                 };
-                // C copies the pair's handler and clientd and may fire them until the client
-                // closes (close handlers fire inside that close), so the client keeps the pair
-                // and, through it, its Handler. Remove cannot release it: dependencies only grow.
-                // TODO: on timeout Aeron add/remove return -1 while the command stays queued
-                // in the client conductor, so even a failed add may stay
-                // registered while we skip retaining it. Once fixed, a successful remove could also
-                // release the pair. Retention on add stays: C fires the pair until the client closes
-                if matches!(
-                    method.fn_name.as_str(),
-                    "aeron_add_available_counter_handler"
-                        | "aeron_add_unavailable_counter_handler"
-                        | "aeron_add_close_handler"
-                ) {
-                    register_handlers.extend(quote! {
-                        if result >= 0 {
-                            if let Some(__inner) = self.inner.as_owned() {
-                                __inner.add_handle_dependency(pair);
-                            }
-                        }
-                    });
-                }
-
                 let mut additional_methods = vec![];
                 if unchecked_text && crate::string_views::has_owned_method(&self.type_name, method) {
                     let owned_name = format_ident!("{}_owned", fn_name);
@@ -1275,7 +1291,7 @@ impl CWrapper {
                         if __owner.started.load(std::sync::atomic::Ordering::Acquire) { return Ok(0); }
                     };
                     quote! {
-                        let __owner = self.inner.as_owned().ok_or_else(|| AeronCError::with_message(-1, "manual conductor operations require an owning client handle"))?;
+                        let __owner = self.inner.as_owned().ok_or_else(|| #error_type::with_message(-1, "manual conductor operations require an owning client handle"))?;
                         #started
                         let __operation = __owner.operation_guard()?;
                         #started
@@ -1291,10 +1307,10 @@ impl CWrapper {
                 let mark_started = if method.fn_name == "aeron_start" {
                     quote! { if result >= 0 { __owner.started.store(true, std::sync::atomic::Ordering::Release); } }
                 } else { quote! {} };
-                Self::add_mut_string_methods_if_applicable(method, &fn_name, uses_self, &method_docs, &mut additional_methods);
+                self.add_mut_string_methods_if_applicable(method, &fn_name, uses_self, &method_docs, &mut additional_methods);
 
                 // getter methods
-                Self::add_getter_instead_of_mut_arg_if_applicable(wrappers, method, &fn_name, &where_clause, &possible_self, &method_docs, &mut additional_methods);
+                self.add_getter_instead_of_mut_arg_if_applicable(wrappers, method, &fn_name, &where_clause, &possible_self, &method_docs, &mut additional_methods);
                 self.add_constants_forwarders(wrappers, method, &mut additional_methods);
 
                 // `_fn` stack-closure variant, emitted straight from the plan (sync-only:
@@ -1376,7 +1392,7 @@ impl CWrapper {
                     let mut_field = mut_primitivies.first().unwrap();
                     // keep the qualified path (`c_int` is only valid qualified), not only its last segment
                     let rt: Type = parse_str(mut_field.c_type.trim_start_matches("* mut").trim()).unwrap();
-                    let return_type = quote! { Result<#rt, AeronCError> };
+                    let return_type = quote! { Result<#rt, #error_type> };
 
                     let fn_arguments= fn_arguments.into_iter().filter(|arg| {!arg.to_string().contains("& mut ")})
                         .collect_vec();
@@ -1386,33 +1402,8 @@ impl CWrapper {
                         .map(|(i, _)| i)
                         .next().unwrap();
 
-                    // These counter functions write their output on every nonnegative
-                    // return (aeron_counters_manager.c). Other APIs can return success
-                    // without writing, for example a missing URI timeout parameter.
-                    let writes_output_on_success = matches!(method.fn_name.as_str(),
-                        "aeron_counters_reader_counter_registration_id"
-                            | "aeron_counters_reader_counter_owner_id"
-                            | "aeron_counters_reader_counter_reference_id"
-                            | "aeron_counters_reader_counter_state"
-                            | "aeron_counters_reader_counter_type_id"
-                            | "aeron_counters_reader_free_for_reuse_deadline_ms"
-                    );
-                    let output_init = if writes_output_on_success {
-                        arg_names[idx] = quote! { mut_result.as_mut_ptr() };
-                        quote! { let mut mut_result = std::mem::MaybeUninit::<#rt>::uninit(); }
-                    } else {
-                        arg_names[idx] = quote! { &mut mut_result };
-                        quote! { let mut mut_result: #rt = Default::default(); }
-                    };
-                    let output_read = if writes_output_on_success {
-                        quote! {
-                            // SAFETY: the audited native function wrote the output.
-                            // The error path above neither reads nor logs its value.
-                            let mut_result = mut_result.assume_init();
-                        }
-                    } else {
-                        quote! {}
-                    };
+                    arg_names[idx] = quote! { &mut mut_result };
+                    let output_init = quote! { let mut mut_result: #rt = Default::default(); };
 
                     let mut first = true;
                     let mut method_docs = method_docs.iter()
@@ -1465,9 +1456,8 @@ impl CWrapper {
                                 if err_code < 0 {
                                     #[cfg(feature = "log-c-bindings")]
                                     log::info!("  -> err_code = {:?}", err_code);
-                                    return Err(AeronCError::from_code(err_code));
+                                    return Err(#error_type::from_code(err_code));
                                 }
-                                #output_read
                                 #[cfg(feature = "log-c-bindings")]
                                 log::info!("  -> err_code = {:?}, result = {:?}", err_code, mut_result);
                                 Ok(mut_result)
@@ -1517,20 +1507,7 @@ impl CWrapper {
                     }
                 };
 
-                // Archive control operations return typed errors (AeronArchiveError) so
-                // callers can match on the structured code. Apply uniformly at the token
-                // level to every method on `aeron_archive_t`, covering the main body plus the
-                // `additional_methods` (_fn variants, out-param getters, string getters)
-                // which all live in this same closure scope.
-                if self.type_name == "aeron_archive_t" {
-                    __method_tokens
-                        .to_string()
-                        .replace("AeronCError", "AeronArchiveError")
-                        .parse()
-                        .expect("AeronArchiveError token substitution must yield valid tokens")
-                } else {
-                    __method_tokens
-                }
+                __method_tokens
             })
             .collect()
     }
@@ -1627,6 +1604,7 @@ impl CWrapper {
         method: &Method,
         additional_methods: &mut Vec<TokenStream>,
     ) {
+        let error_type = self.method_error_type();
         if method.struct_method_name != "constants" || method.arguments.len() != 2 {
             return;
         }
@@ -1651,7 +1629,7 @@ impl CWrapper {
             additional_methods.push(quote! {
                 #[inline]
                 #[doc = #doc]
-                pub fn #name(&self) -> Result<#value_type, AeronCError> {
+                pub fn #name(&self) -> Result<#value_type, #error_type> {
                     Ok(self.get_constants()?.#name())
                 }
             });
@@ -1659,6 +1637,7 @@ impl CWrapper {
     }
 
     fn add_getter_instead_of_mut_arg_if_applicable(
+        &self,
         wrappers: &BTreeMap<String, CWrapper>,
         method: &Method,
         fn_name: &Ident,
@@ -1667,6 +1646,7 @@ impl CWrapper {
         method_docs: &Vec<TokenStream>,
         additional_methods: &mut Vec<TokenStream>,
     ) {
+        let error_type = self.method_error_type();
         if POINTER_OUTPUT_METHODS.contains(&method.struct_method_name.as_str()) && method.arguments.len() == 2 {
             let rt = ReturnType::new(method.arguments[1].clone(), wrappers.clone());
             let class = format_ident!("{}", rt.pointee_wrapper().expect("native constants output").class_name);
@@ -1699,13 +1679,13 @@ impl CWrapper {
             additional_methods.push(quote! {
                 #[inline]
                 #(#method_docs)*
-                pub fn #getter_method #where_clause(#possible_self) -> Result<#return_type, AeronCError> {
+                pub fn #getter_method #where_clause(#possible_self) -> Result<#return_type, #error_type> {
                     let mut value = std::mem::MaybeUninit::uninit();
                     // SAFETY: Aeron's constants/values functions fill every field when they
                     // return 0 and write nothing otherwise, so no zeroing is needed
                     let code = unsafe { #c_fn(self.get_inner(), value.as_mut_ptr()) };
                     if code < 0 {
-                        return Err(AeronCError::from_code(code));
+                        return Err(#error_type::from_code(code));
                     }
                     Ok(#class::from_resource(#output_storage))
                 }
@@ -1714,12 +1694,14 @@ impl CWrapper {
     }
 
     fn add_mut_string_methods_if_applicable(
+        &self,
         method: &Method,
         fn_name: &Ident,
         uses_self: bool,
         method_docs: &Vec<TokenStream>,
         additional_methods: &mut Vec<TokenStream>,
     ) {
+        let error_type = self.method_error_type();
         if method.arguments.len() == 3 && uses_self {
             let method_docs = method_docs.clone();
             let into_method = format_ident!("{}_into", fn_name);
@@ -1743,7 +1725,7 @@ impl CWrapper {
                         #[cfg(feature = "log-c-bindings")]
                         log::info!("{}({:p}, {capacity}) -> {code}", stringify!(#native_fn), buffer);
                         if code < 0 {
-                            return Err(AeronCError::from_code(code));
+                            return Err(#error_type::from_code(code));
                         }
                         let valid = if capacity == 0 {
                             0
@@ -1784,7 +1766,7 @@ impl CWrapper {
     pub fn #string_method(
         &self,
         max_length: usize,
-    ) -> Result<String, AeronCError> {
+    ) -> Result<String, #error_type> {
         let mut result = String::with_capacity(max_length);
         self.#into_method(&mut result)?;
         Ok(result)
@@ -1796,7 +1778,7 @@ impl CWrapper {
     pub fn #into_method(
         &self,
         dst_truncate_to_capacity: &mut String,
-    ) -> Result<i32, AeronCError> {
+    ) -> Result<i32, #error_type> {
         #write_string
     }
                         });
@@ -1959,6 +1941,10 @@ impl CWrapper {
 
     /// Generate the constructor for the struct
     fn generate_constructor(&self, wrappers: &BTreeMap<String, CWrapper>) -> Vec<TokenStream> {
+        // Custom storage with a custom constructor supplies the complete creation path.
+        if self.custom_resource && self.skipped_methods.contains("new") {
+            return Vec::new();
+        }
         let native_type = format_ident!("{}", self.type_name);
         let constructors = self
             .methods
@@ -2082,7 +2068,7 @@ impl CWrapper {
                             .replace("init", "new")
                             .replace("create", "new")
                     );
-                    // A hand-written constructor of the same name wraps this one, so keep it crate-private
+                    // Other handwritten constructors wrap this crate-private native constructor.
                     let (fn_name, visibility) = if self.skipped_methods.contains(&fn_name.to_string()) {
                         (format_ident!("{}_native", fn_name), quote! { pub(crate) })
                     } else {
@@ -2145,13 +2131,6 @@ impl CWrapper {
                     // client frees the async struct itself once its poll completes
                     let cleanup_tokens = if method.fn_name.contains("_destination") {
                         quote! { None }
-                    } else if method.fn_name == "aeron_archive_proxy_create" {
-                        quote! { Some(Box::new(|ctx_field| unsafe {
-                            // Rust owns the publication separately. Native delete also
-                            // closes it unless we detach it before deleting the proxy.
-                            (**ctx_field).exclusive_publication = std::ptr::null_mut();
-                            aeron_archive_proxy_delete(*ctx_field)
-                        })) }
                     } else {
                         quote! {
                             Some(Box::new(move |ctx_field| unsafe {
@@ -2175,35 +2154,6 @@ impl CWrapper {
                             #init_fn(#(#init_args),*)
                         }
                     };
-                    let (create_resource, create_owner, parent_deps) = if method.fn_name == "aeron_archive_proxy_create" {
-                        (
-                            quote! { let resource_constructor = ManagedCResource::<#native_type>::initialise(#initialize)?; },
-                            quote! {{
-                                let cleanup: Option<CleanupBox<#native_type>> = #cleanup_tokens;
-                                CResource::native_with_retained(
-                                    resource_constructor,
-                                    cleanup.expect("proxy cleanup"),
-                                    |owner| {
-                                        owner.inline_value.0 = Some((
-                                            ctx_copy.inner.as_owned().expect("owned archive context").clone(),
-                                            exclusive_publication_copy.inner.as_owned().expect("owned publication").clone(),
-                                        ));
-                                    },
-                                )
-                            }},
-                            Vec::new(),
-                        )
-                    } else {
-                        (
-                            quote! {
-                                let resource_constructor = ManagedCResource::<#native_type>::new(
-                                    #initialize, #cleanup_tokens, false,
-                                )?;
-                            },
-                            quote! { CResource::new(ResourceRef::new(resource_constructor)) },
-                            parent_deps,
-                        )
-                    };
                     quote! {
                         #[inline]
                         #(#method_docs)*
@@ -2212,9 +2162,11 @@ impl CWrapper {
                             #freeze_context
                             #(#handler_keeps)*
                             #(#lets)*
-                            #create_resource
+                            let resource_constructor = ManagedCResource::<#native_type>::new(
+                                #initialize, #cleanup_tokens, false,
+                            )?;
                             #commit_context
-                            let result = Self { inner: #create_owner.into() };
+                            let result = Self { inner: CResource::new(ResourceRef::new(resource_constructor)).into() };
                             #(#parent_deps)*
                             #(#handler_deps)*
                             Ok(result)
@@ -2499,6 +2451,7 @@ impl CWrapper {
 
     fn generate_allocation_test(&self, wrappers: &BTreeMap<String, CWrapper>) -> TokenStream {
         let class_name = format_ident!("{}", self.class_name);
+        let native_type = format_ident!("{}", self.type_name);
 
         let has_c_constructor = self
             .methods
@@ -2517,9 +2470,9 @@ impl CWrapper {
                 #[test]
                 #[file_serial(global)]
                 fn test_new_on_stack() {
-                    crate::test_alloc::assert_no_allocation(|| {
+                    crate::test_alloc::assert_no_heap_allocation(|| {
                         for _ in 0..100 {
-                            let _ = unsafe { #class_name::new_zeroed_on_stack() };
+                            std::hint::black_box(unsafe { #class_name::new_zeroed_on_stack() });
                         }
                     });
                 }
@@ -2531,9 +2484,9 @@ impl CWrapper {
                 #[test]
                 #[file_serial(global)]
                 fn test_new() {
-                    crate::test_alloc::assert_no_allocation(|| {
+                    crate::test_alloc::assert_heap_allocations(100, || {
                         for _ in 0..100 {
-                            let _ = #class_name::new();
+                            std::hint::black_box(#class_name::new().unwrap());
                         }
                     });
                 }
@@ -2545,9 +2498,12 @@ impl CWrapper {
                 #[test]
                 #[file_serial(global)]
                 fn test_default() {
-                    crate::test_alloc::assert_no_allocation(|| {
+                    type ValueStorage = <<#native_type as NativeResource>::Pointer as ResourcePointer<#native_type>>::Value;
+                    let boxed = !<ValueStorage as ResourceValueStorage<#native_type>>::INLINE
+                        && std::mem::size_of::<#native_type>() > 0;
+                    crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
                         for _ in 0..100 {
-                            let _ = #class_name::default();
+                            std::hint::black_box(#class_name::default());
                         }
                     });
                 }
@@ -2617,6 +2573,21 @@ mod pointer_storage_tests {
 mod parse_custom_methods_tests {
     use super::parse_custom_methods;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn extracts_custom_storage_from_native_resource_impls() {
+        let resources = super::parse_custom_resources(
+            r#"
+            unsafe impl crate::NativeResource for widget_t {
+                type Policy = LocalResource;
+                type Pointer = ReloadPointer;
+            }
+            impl Display for Other { fn fmt(&self) {} }
+            impl Widget { fn new() {} }
+        "#,
+        );
+        assert_eq!(resources, BTreeSet::from(["widget_t".to_owned()]));
+    }
 
     #[test]
     fn extracts_method_names_from_inherent_impls() {
@@ -3864,16 +3835,13 @@ pub fn generate_rust_code(
                 .filter(|t| !t.is_empty())
                 .collect();
 
-            // `new` signatures are already tokens here, so match the rendered `name : Aeron`
-            let client_arg_name = |a: &TokenStream| {
-                let a = a.to_string();
-                (a.contains(" : Aeron") || a.contains(" : & Aeron"))
-                    .then(|| format_ident!("{}", a.split_whitespace().next().unwrap()))
-            };
-            let async_dependancies = async_new_args
+            let async_dependancies = new_method
+                .arguments
                 .iter()
-                .filter_map(client_arg_name)
-                .map(|var_name| {
+                .skip(1)
+                .filter(|arg| arg.is_single_mut_pointer() && wrappers.contains_key(arg.base_type()))
+                .map(|arg| {
+                    let var_name = arg.as_ident();
                     let callback_snapshot = if handle_is_archive_context(&client_class.type_name) {
                         quote! { result.inner.copy_dependencies_from(&#var_name.inner); }
                     } else {
@@ -3905,7 +3873,11 @@ pub fn generate_rust_code(
 
             // The `Aeron` client argument, if any, keeps retained handlers alive and is passed to
             // `..._cancel(client, async)` on drop and `.cancel()`
-            let async_client_var: Option<Ident> = async_new_args.iter().find_map(client_arg_name);
+            let async_client_var = new_method
+                .arguments
+                .iter()
+                .find(|arg| arg.is_single_mut_pointer() && arg.base_type() == "aeron_t")
+                .map(Arg::as_ident);
 
             let mut async_handler_deps: Vec<TokenStream> =
                 CWrapper::handler_dependency_registrations(&new_method.arguments);
@@ -4621,58 +4593,11 @@ pub fn generate_rust_code(
     let emits_policy = aliases.iter().all(|w| w.type_name >= wrapper.type_name);
     let pointer_storage =
         if wrapper.caches_owned_value_pointer() && aliases.iter().all(|alias| alias.caches_owned_value_pointer()) {
-            if matches!(
-                wrapper.type_name.as_str(),
-                "aeron_buffer_claim_t" | "aeron_header_values_t"
-            ) {
-                quote! { CachedPointer<Self, InlineResourceValue<Self>> }
-            } else {
-                quote! { CachedPointer<Self> }
-            }
-        } else if wrapper.type_name == "aeron_archive_proxy_t" {
-            // Native proxy cleanup runs before these two retained parents drop.
-            quote! { ReloadPointer<RetainedResourceValue<Option<(
-                ResourceRef<ManagedCResource<aeron_archive_context_t>>,
-                ResourceRef<ManagedCResource<aeron_exclusive_publication_t>>,
-            )>>> }
-        } else if wrapper.type_name == "aeron_image_t" {
-            // The owner keeps the subscription alive through native image release.
-            quote! { ReloadPointer<RetainedResourceValue<Option<ResourceRef<ManagedCResource<aeron_subscription_t>>>>> }
-        } else if matches!(wrapper.type_name.as_str(), "aeron_uri_string_builder_t" | "aeron_uri_t")
-            && !wrapper.opaque
-            && aliases.iter().all(|alias| alias.type_name == wrapper.type_name)
-        {
-            // Native close releases entries, not the Rust-owned struct. Parsing
-            // receives the owner's final address before storing internal pointers.
-            quote! { ReloadPointer<InlineResourceValue<Self>> }
-        } else if matches!(
-            wrapper.type_name.as_str(),
-            "aeron_archive_replay_params_t" | "aeron_archive_replication_params_t"
-        ) && !wrapper.opaque
-            && wrapper.has_default_method()
-            && !wrapper.methods.iter().any(|method| {
-                method.arguments.iter().any(Arg::is_double_mut_pointer)
-                    || ["_close", "_delete", "_destroy", "_free"]
-                        .iter()
-                        .any(|suffix| method.fn_name.ends_with(suffix))
-            })
-            && aliases.iter().all(|alias| alias.type_name == wrapper.type_name)
-        {
-            // Native init fills the existing value. Reload the owner's pointer as before.
-            if wrapper.type_name == "aeron_archive_replication_params_t" {
-                quote! {
-                    ReloadPointer<InlineResourceValue<Self, Option<(
-                        aeron_archive_encoded_credentials_t,
-                        [std::borrow::Cow<'static, [u8]>; 4],
-                    )>>>
-                }
-            } else {
-                quote! { ReloadPointer<InlineResourceValue<Self>> }
-            }
+            quote! { CachedPointer<Self> }
         } else {
             quote! { ReloadPointer }
         };
-    let native_policy = if emits_policy {
+    let native_policy = if emits_policy && !aliases.iter().any(|alias| alias.custom_resource) {
         quote! {
             unsafe impl NativeResource for #type_name {
                 type Policy = #policy;

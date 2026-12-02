@@ -2,6 +2,40 @@
 use super::*;
 
 #[test]
+fn failed_handler_registration_retains_the_callback_until_client_cleanup() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct Watched(Arc<AtomicUsize>);
+    impl Drop for Watched {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    impl AeronCloseClientCallback for Watched {
+        fn handle_aeron_on_close_client(&mut self) {}
+    }
+    unsafe extern "C" fn reject_registration(_: *mut aeron_t, pair: *mut aeron_on_close_client_pair_t) -> i32 {
+        // SAFETY: the native null-client check returns before submitting a command.
+        unsafe { aeron_add_close_handler(std::ptr::null_mut(), pair) }
+    }
+
+    let driver = rusteron_media_driver::testing::EmbeddedDriver::launch().unwrap();
+    let client = Aeron::connect_dir(driver.dir()).unwrap();
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let pair = AeronCloseClientPair::new(Some(&SharedHandler::new_shared(Watched(dropped.clone())))).unwrap();
+    // SAFETY: the native validation error cannot leave a command queued.
+    let result = unsafe { client.update_client_handler(&pair, true, "reject_registration", reject_registration) };
+    assert!(result.is_err());
+    drop(pair);
+    assert_eq!(dropped.load(Ordering::SeqCst), 0);
+    drop(client);
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn publication_error_copy_keeps_the_full_frame_after_the_source_drops() {
     #[repr(C)]
     struct Frame {
@@ -885,15 +919,9 @@ fn inline_uri_builder_keeps_native_parameters_after_moves_and_unwinds() {
 }
 
 #[test]
-fn uri_text_below_two_kib_uses_no_rust_heap_storage() {
+fn uri_text_below_512_bytes_uses_no_rust_heap_storage() {
     let builder = AeronUriStringBuilder::ipc().unwrap();
-    for text in [
-        "x".repeat(32),
-        "x".repeat(256),
-        "x".repeat(1408),
-        "x".repeat(2047),
-        "é".repeat(704),
-    ] {
+    for text in ["x".repeat(32), "x".repeat(256), "x".repeat(511), "é".repeat(255)] {
         let key = text.clone().into_c_string();
         builder.put(&key, c"remove me").unwrap();
         crate::test_alloc::assert_no_heap_allocation(|| {

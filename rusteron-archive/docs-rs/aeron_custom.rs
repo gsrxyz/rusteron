@@ -1,4 +1,186 @@
 
+impl<S: ResourceStorage<aeron_t>> Aeron<S> {
+    #[inline]
+    unsafe fn update_client_handler<H: ResourceHandleExt>(
+        &self,
+        pair: &H,
+        retain: bool,
+        name: &str,
+        call: unsafe extern "C" fn(*mut aeron_t, *mut H::Native) -> i32,
+    ) -> Result<i32, AeronCError>
+    where
+        SharedResource: AcceptHandleDependency<H::Native>,
+    {
+        if retain {
+            let owner = self
+                .inner
+                .as_owned()
+                .ok_or_else(|| AeronCError::with_message(-1, "callback registration requires an owning client"))?;
+            // A failed add can still be queued in C. Retain before submitting it.
+            owner.add_handle_dependency(pair);
+        }
+        // SAFETY: the caller guarantees conductor progress before the native timeout.
+        let result = unsafe { call(self.get_inner(), pair.resource().get()) };
+        #[cfg(feature = "log-c-bindings")]
+        log::info!(
+            "{name}({:p}, {:p}) -> {result}",
+            self.get_inner(),
+            pair.resource().get()
+        );
+        if result < 0 {
+            Err(AeronCError::from_code(result))
+        } else {
+            Ok(result)
+        }
+    }
+
+    /// Adds a handler for available counters.
+    /// The client retains the handler until cleanup, including when C returns an error.
+    ///
+    /// # Safety
+    /// The conductor must process this command before the driver timeout. Aeron C
+    /// leaves a pointer to a stack command queued on timeout. Use conductor invoker
+    /// mode for synchronous processing. Keep the client live throughout the call.
+    #[inline]
+    pub unsafe fn add_available_counter_handler(&self, pair: &AeronAvailableCounterPair) -> Result<i32, AeronCError> {
+        // SAFETY: the caller guarantees the native command completes before timeout.
+        unsafe {
+            self.update_client_handler(
+                pair,
+                true,
+                stringify!(aeron_add_available_counter_handler),
+                aeron_add_available_counter_handler,
+            )
+        }
+    }
+
+    /// Removes a handler for available counters.
+    /// Removal keeps Rust's retained handler alive until client cleanup.
+    ///
+    /// # Safety
+    /// The conductor must process this command before the driver timeout. Aeron C
+    /// leaves a pointer to a stack command queued on timeout. Use conductor invoker
+    /// mode for synchronous processing. Keep the client live throughout the call.
+    #[inline]
+    pub unsafe fn remove_available_counter_handler(
+        &self,
+        pair: &AeronAvailableCounterPair,
+    ) -> Result<i32, AeronCError> {
+        // SAFETY: the caller guarantees the native command completes before timeout.
+        unsafe {
+            self.update_client_handler(
+                pair,
+                false,
+                stringify!(aeron_remove_available_counter_handler),
+                aeron_remove_available_counter_handler,
+            )
+        }
+    }
+
+    /// Adds a handler for unavailable counters.
+    /// The client retains the handler until cleanup, including when C returns an error.
+    ///
+    /// # Safety
+    /// The conductor must process this command before the driver timeout. Aeron C
+    /// leaves a pointer to a stack command queued on timeout. Use conductor invoker
+    /// mode for synchronous processing. Keep the client live throughout the call.
+    #[inline]
+    pub unsafe fn add_unavailable_counter_handler(
+        &self,
+        pair: &AeronUnavailableCounterPair,
+    ) -> Result<i32, AeronCError> {
+        // SAFETY: the caller guarantees the native command completes before timeout.
+        unsafe {
+            self.update_client_handler(
+                pair,
+                true,
+                stringify!(aeron_add_unavailable_counter_handler),
+                aeron_add_unavailable_counter_handler,
+            )
+        }
+    }
+
+    /// Removes a handler for unavailable counters.
+    /// Removal keeps Rust's retained handler alive until client cleanup.
+    ///
+    /// # Safety
+    /// The conductor must process this command before the driver timeout. Aeron C
+    /// leaves a pointer to a stack command queued on timeout. Use conductor invoker
+    /// mode for synchronous processing. Keep the client live throughout the call.
+    #[inline]
+    pub unsafe fn remove_unavailable_counter_handler(
+        &self,
+        pair: &AeronUnavailableCounterPair,
+    ) -> Result<i32, AeronCError> {
+        // SAFETY: the caller guarantees the native command completes before timeout.
+        unsafe {
+            self.update_client_handler(
+                pair,
+                false,
+                stringify!(aeron_remove_unavailable_counter_handler),
+                aeron_remove_unavailable_counter_handler,
+            )
+        }
+    }
+
+    /// Adds a handler for client close.
+    /// The client retains the handler until cleanup, including when C returns an error.
+    ///
+    /// # Safety
+    /// The conductor must process this command before the driver timeout. Aeron C
+    /// leaves a pointer to a stack command queued on timeout. Use conductor invoker
+    /// mode for synchronous processing. Keep the client live throughout the call.
+    #[inline]
+    pub unsafe fn add_close_handler(&self, pair: &AeronCloseClientPair) -> Result<i32, AeronCError> {
+        // SAFETY: the caller guarantees the native command completes before timeout.
+        unsafe { self.update_client_handler(pair, true, stringify!(aeron_add_close_handler), aeron_add_close_handler) }
+    }
+
+    /// Removes a handler for client close.
+    /// Removal keeps Rust's retained handler alive until client cleanup.
+    ///
+    /// # Safety
+    /// The conductor must process this command before the driver timeout. Aeron C
+    /// leaves a pointer to a stack command queued on timeout. Use conductor invoker
+    /// mode for synchronous processing. Keep the client live throughout the call.
+    #[inline]
+    pub unsafe fn remove_close_handler(&self, pair: &AeronCloseClientPair) -> Result<i32, AeronCError> {
+        // SAFETY: the caller guarantees the native command completes before timeout.
+        unsafe {
+            self.update_client_handler(
+                pair,
+                false,
+                stringify!(aeron_remove_close_handler),
+                aeron_remove_close_handler,
+            )
+        }
+    }
+}
+
+// SAFETY: The claim value stays inside its owner until the last handle drops.
+unsafe impl NativeResource for aeron_buffer_claim_t {
+    type Policy = LocalResource;
+    type Pointer = CachedPointer<Self, InlineResourceValue<Self>>;
+}
+
+// SAFETY: Copied header values stay inside their owner and have no native cleanup.
+unsafe impl NativeResource for aeron_header_values_t {
+    type Policy = LocalResource;
+    type Pointer = CachedPointer<Self, InlineResourceValue<Self>>;
+}
+
+// SAFETY: Native close frees builder entries without freeing the inline struct.
+unsafe impl NativeResource for aeron_uri_string_builder_t {
+    type Policy = LocalResource;
+    type Pointer = ReloadPointer<InlineResourceValue<Self>>;
+}
+
+// SAFETY: The owner supplies a stable parse address and closes native URI parameters first.
+unsafe impl NativeResource for aeron_uri_t {
+    type Policy = LocalResource;
+    type Pointer = ReloadPointer<InlineResourceValue<Self>>;
+}
+
 // code here is included in all modules and extends generated classes
 pub static AERON_IPC_STREAM: &std::ffi::CStr = c"aeron:ipc";
 
@@ -658,12 +840,12 @@ impl AeronSubscription {
         if image.is_null() {
             return None;
         }
-        let subscription = self.inner.owner().clone();
-        let resource = CResource::native_with_retained(
+        let resource = CResource::new(ResourceRef::new(ManagedCResource::with_pointer(
             image,
-            Box::new(|ctx| unsafe { aeron_image_release(*ctx) }),
-            |owner| owner.inline_value.0 = Some(subscription),
-        );
+            Some(Box::new(|ctx| unsafe { aeron_image_release(*ctx) })),
+            false,
+        )));
+        resource.add_handle_dependency(self);
         Some(AeronImage { inner: resource.into() })
     }
 
@@ -1019,11 +1201,11 @@ impl Drop for AeronUriStringBuilderStack {
 
 #[inline]
 fn with_uri_c_str<R>(value: &str, error_code: i32, call: impl FnOnce(&std::ffi::CStr) -> Result<R, AeronCError>) -> Result<R, AeronCError> {
-    if value.len() >= 2048 {
+    if value.len() >= 512 {
         let value = std::ffi::CString::new(value).map_err(|_| AeronCError::from_code(error_code))?;
         return call(&value);
     }
-    let mut buffer = std::mem::MaybeUninit::<[u8; 2048]>::uninit();
+    let mut buffer = std::mem::MaybeUninit::<[u8; 512]>::uninit();
     let pointer = buffer.as_mut_ptr().cast::<u8>();
     // SAFETY: the length check leaves room for the terminator. Only the copied
     // prefix and terminator are read, and C copies this text before returning.
@@ -2730,6 +2912,70 @@ impl<F: FnMut(&[u8], &AeronHeader<Borrowed<aeron_header_t>>) -> aeron_controlled
 // generated `aeron_custom.rs` of rusteron-archive ONLY. Unlike the common custom file,
 // this one may reference archive-only types (AeronArchive, AeronArchiveContext, ...).
 
+// SAFETY: native proxy deletion runs before its parent dependencies drop.
+unsafe impl NativeResource for aeron_archive_proxy_t {
+    type Policy = LocalResource;
+    type Pointer = ReloadPointer;
+}
+
+// SAFETY: native init writes into the owner's stable value and does not own its storage.
+unsafe impl NativeResource for aeron_archive_replay_params_t {
+    type Policy = LocalResource;
+    type Pointer = ReloadPointer<InlineResourceValue<Self>>;
+}
+
+// SAFETY: native init writes into the owner's stable value. Builder inputs use dependencies.
+unsafe impl NativeResource for aeron_archive_replication_params_t {
+    type Policy = LocalResource;
+    type Pointer = ReloadPointer<InlineResourceValue<Self>>;
+}
+
+impl AeronArchiveProxy {
+    /// Creates a native proxy and retains its context and publication through cleanup.
+    pub fn new(
+        ctx: &AeronArchiveContext,
+        exclusive_publication: &AeronExclusivePublication,
+        retry_attempts: i32,
+    ) -> Result<Self, AeronCError> {
+        let pointer = ManagedCResource::<aeron_archive_proxy_t>::initialise(|output| {
+            // SAFETY: both parents own live native objects. C initializes output on success.
+            let result = unsafe {
+                aeron_archive_proxy_create(
+                    output,
+                    ctx.get_inner(),
+                    exclusive_publication.get_inner(),
+                    retry_attempts,
+                )
+            };
+            #[cfg(feature = "log-c-bindings")]
+            log::info!(
+                "aeron_archive_proxy_create({:p}, {:p}, {retry_attempts}) -> {result}",
+                ctx.get_inner(),
+                exclusive_publication.get_inner()
+            );
+            result
+        })?;
+        let resource = CResource::new(ResourceRef::new(ManagedCResource::with_pointer(
+            pointer,
+            Some(Box::new(|pointer| {
+                // SAFETY: this owner deletes the proxy once. Rust owns the publication
+                // separately, so detach it before C's delete would close it again.
+                unsafe {
+                    (**pointer).exclusive_publication = std::ptr::null_mut();
+                    let result = aeron_archive_proxy_delete(*pointer);
+                    #[cfg(feature = "log-c-bindings")]
+                    log::info!("aeron_archive_proxy_delete({:p}) -> {result}", *pointer);
+                    result
+                }
+            })),
+            false,
+        )));
+        resource.add_handle_dependency(ctx);
+        resource.add_handle_dependency(exclusive_publication);
+        Ok(Self { inner: resource.into() })
+    }
+}
+
 /// Supplies binary credentials for archive connections and challenge responses.
 ///
 /// Aeron can request initial credentials again when it retries a connection.
@@ -2745,35 +2991,12 @@ pub trait AeronArchiveCredentials: 'static {
     }
 }
 
-// C reads these responses and returns them through on_free. The context and
-// connection dependencies retain this immutable allocation through native cleanup.
-struct StaticArchiveCredentials {
-    encoded: aeron_archive_encoded_credentials_t,
-    empty: aeron_archive_encoded_credentials_t,
-    _data: Box<[u8]>,
-}
+struct StaticArchiveCredentials(Vec<u8>);
 
-unsafe extern "C" fn static_archive_credentials_encoded(
-    clientd: *mut std::os::raw::c_void,
-) -> *mut aeron_archive_encoded_credentials_t {
-    // SAFETY: native registration retains this Rc allocation. C only reads the response.
-    unsafe { std::ptr::addr_of!((*clientd.cast::<StaticArchiveCredentials>()).encoded).cast_mut() }
-}
-
-unsafe extern "C" fn static_archive_credentials_challenge(
-    challenge: *mut aeron_archive_encoded_credentials_t,
-    clientd: *mut std::os::raw::c_void,
-) -> *mut aeron_archive_encoded_credentials_t {
-    // SAFETY: C supplies the challenge for this call. Match the dynamic supplier's
-    // rejection of absent or invalid challenge buffers before returning an empty response.
-    let Some(challenge) = (unsafe { challenge.as_ref() }) else {
-        return std::ptr::null_mut();
-    };
-    if challenge.length > 0 && (challenge.data.is_null() || challenge.length as usize > isize::MAX as usize) {
-        return std::ptr::null_mut();
+impl AeronArchiveCredentials for StaticArchiveCredentials {
+    fn encoded_credentials(&mut self) -> Vec<u8> {
+        self.0.clone()
     }
-    // SAFETY: native registration retains this immutable allocation through cleanup.
-    unsafe { std::ptr::addr_of!((*clientd.cast::<StaticArchiveCredentials>()).empty).cast_mut() }
 }
 
 struct ArchiveCredentialsBuffer {
@@ -2787,8 +3010,6 @@ struct ArchiveCredentialsState<T> {
     // The read-only supplier getters do not call on_free. The supplier owns those
     // buffers until it drops.
     allocations: Vec<Box<ArchiveCredentialsBuffer>>,
-    // Keep at most one descriptor after free. Credential bytes are released immediately.
-    recycled: Option<Box<ArchiveCredentialsBuffer>>,
 }
 
 impl<T> ArchiveCredentialsState<T> {
@@ -2796,15 +3017,10 @@ impl<T> ArchiveCredentialsState<T> {
         let Ok(length) = u32::try_from(bytes.len()) else {
             return std::ptr::null_mut();
         };
-        let data = bytes;
-        let native = aeron_archive_encoded_credentials_t { data: data.as_ptr().cast(), length };
-        let mut buffer = if let Some(mut buffer) = self.recycled.take() {
-            buffer.native = native;
-            buffer._data = data;
-            buffer
-        } else {
-            Box::new(ArchiveCredentialsBuffer { native, _data: data })
-        };
+        let mut buffer = Box::new(ArchiveCredentialsBuffer {
+            native: aeron_archive_encoded_credentials_t { data: bytes.as_ptr().cast(), length },
+            _data: bytes,
+        });
         let pointer = &mut buffer.native as *mut _;
         self.allocations.push(buffer);
         pointer
@@ -2864,12 +3080,7 @@ unsafe extern "C" fn archive_credentials_free<T: AeronArchiveCredentials>(
         .iter()
         .position(|buffer| std::ptr::eq(&buffer.native, credentials))
     {
-        let mut buffer = state.allocations.swap_remove(index);
-        // C has returned this response. Release its bytes before caching the descriptor.
-        buffer._data = Vec::new();
-        buffer.native.data = std::ptr::null();
-        buffer.native.length = 0;
-        state.recycled = Some(buffer);
+        state.allocations.swap_remove(index);
     }
 }
 
@@ -2886,35 +3097,12 @@ impl AeronArchiveContext {
     /// }
     /// ```
     ///
-    /// Requests reuse one immutable response. The context and its connections retain the storage.
     /// Changing this context does not change credentials already copied into a connection.
     pub fn set_credentials(&mut self, credentials: &[u8]) -> Result<(), AeronCError> {
         self.inner.check_configurable()?;
-        let length = u32::try_from(credentials.len())
+        u32::try_from(credentials.len())
             .map_err(|_| AeronCError::with_message(-1, "credentials exceed the native u32 length limit"))?;
-        let data: Box<[u8]> = credentials.into();
-        let state = std::rc::Rc::new(StaticArchiveCredentials {
-            encoded: aeron_archive_encoded_credentials_t { data: data.as_ptr().cast(), length },
-            empty: aeron_archive_encoded_credentials_t { data: c"".as_ptr(), length: 0 },
-            _data: data,
-        });
-        // SAFETY: C reads these fixed responses. The dependency retains the Rc for
-        // this context and every connection snapshot. No per-response free is needed.
-        let code = unsafe {
-            aeron_archive_context_set_credentials_supplier(
-                self.get_inner(),
-                Some(static_archive_credentials_encoded),
-                Some(static_archive_credentials_challenge),
-                None,
-                std::rc::Rc::as_ptr(&state).cast_mut().cast(),
-            )
-        };
-        if code < 0 {
-            return Err(AeronCError::from_code(code));
-        }
-        self.inner.as_owned().unwrap()
-            .replace_callback_dependency("archive_credentials", Some(state));
-        Ok(())
+        self.set_credentials_supplier_handler(StaticArchiveCredentials(credentials.to_vec()))
     }
 
     /// Set a credentials supplier for initial authentication and challenge responses.
@@ -2929,7 +3117,6 @@ impl AeronArchiveContext {
         let handler = Handler::new(ArchiveCredentialsState {
             supplier,
             allocations: Vec::new(),
-            recycled: None,
         });
         // SAFETY: these callbacks use the registered Handler's type. The native
         // setter stores its pointer. The context retains the Handler through cleanup
@@ -3377,6 +3564,15 @@ impl AeronArchiveReplayParamsBuilder {
     }
 }
 
+struct ReplicationInputs {
+    // Native wrapper methods can access this descriptor through mutable pointers.
+    credentials: std::cell::UnsafeCell<aeron_archive_encoded_credentials_t>,
+    live_destination: std::borrow::Cow<'static, [u8]>,
+    replication_channel: std::borrow::Cow<'static, [u8]>,
+    src_response_channel: std::borrow::Cow<'static, [u8]>,
+    _credentials: std::borrow::Cow<'static, [u8]>,
+}
+
 /// Replication params with owned strings and credentials.
 /// Clones of the params retain those allocations too.
 pub struct AeronArchiveReplicationParamsOwned {
@@ -3562,36 +3758,28 @@ impl AeronArchiveReplicationParamsBuilder {
         let credentials_str = c_string(self.encoded_credentials)?;
         let credentials_len = u32::try_from(credentials_str.len() - 1)
             .map_err(|_| AeronCError::with_message(-1, "credentials exceed the native u32 length limit"))?;
-        let inputs = (
-            aeron_archive_encoded_credentials_t { data: credentials_str.as_ptr().cast(), length: credentials_len },
-            [live_destination, replication_channel, src_response_channel, credentials_str],
-        );
+        // A dependency keeps this descriptor and its text alive after a params clone.
+        let inputs = std::rc::Rc::new(ReplicationInputs {
+            credentials: std::cell::UnsafeCell::new(aeron_archive_encoded_credentials_t { data: credentials_str.as_ptr().cast(), length: credentials_len }),
+            live_destination,
+            replication_channel,
+            src_response_channel,
+            _credentials: credentials_str,
+        });
         let native = aeron_archive_replication_params_t {
             stop_position: self.stop_position.unwrap_or(AERON_NULL_VALUE as i64),
             dst_recording_id: self.dst_recording_id.unwrap_or(AERON_NULL_VALUE as i64),
-            live_destination: std::ptr::null(),
-            replication_channel: std::ptr::null(),
-            src_response_channel: std::ptr::null(),
+            live_destination: inputs.live_destination.as_ptr().cast(),
+            replication_channel: inputs.replication_channel.as_ptr().cast(),
+            src_response_channel: inputs.src_response_channel.as_ptr().cast(),
             channel_tag_id: self.channel_tag_id.unwrap_or(AERON_NULL_VALUE as i64),
             subscription_tag_id: self.subscription_tag_id.unwrap_or(AERON_NULL_VALUE as i64),
             file_io_max_length: self.file_io_max_length.unwrap_or(AERON_NULL_VALUE),
             replication_session_id: self.replication_session_id.unwrap_or(AERON_NULL_VALUE),
-            encoded_credentials: std::ptr::null_mut(),
+            encoded_credentials: inputs.credentials.get(),
         };
         let params = AeronArchiveReplicationParams::from_resource(CResource::owned_value(native));
-        let owner = params.inner.as_owned().expect("owned replication parameters");
-        // SAFETY: this owner has its final address and is not shared yet. Store
-        // the descriptor before pointing the native params into its retained data.
-        unsafe {
-            let retained = &mut *owner.inline_value._retained.get();
-            *retained = Some(inputs);
-            let inputs = retained.as_mut().unwrap();
-            let native = &mut *params.get_inner();
-            native.live_destination = inputs.1[0].as_ptr().cast();
-            native.replication_channel = inputs.1[1].as_ptr().cast();
-            native.src_response_channel = inputs.1[2].as_ptr().cast();
-            native.encoded_credentials = &raw mut inputs.0;
-        }
+        params.inner.add_dependency(inputs);
         Ok(AeronArchiveReplicationParamsOwned { params })
     }
 }

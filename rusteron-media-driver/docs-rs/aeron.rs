@@ -1,3 +1,4 @@
+
 type aeron_client_registering_resource_t = aeron_client_registering_resource_stct;
 unsafe impl NativeResource for addrinfo {
     type Policy = LocalResource;
@@ -280,9 +281,9 @@ mod addrinfo_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { Addrinfo::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { Addrinfo::new_zeroed_on_stack() });
             }
         });
     }
@@ -466,13 +467,6 @@ pub trait ResourcePointer<T: NativeResource>: resource_sealed::Pointer + Clone {
 pub trait ResourceValueStorage<T: NativeResource>: resource_sealed::ValueStorage + Default {
     const INLINE: bool;
     fn as_mut_ptr(&self) -> *mut T;
-    #[doc = " Initialize the storage in place. A panic leaves no owned fields initialized."]
-    #[doc = " # Safety"]
-    #[doc = " `destination` must point to aligned, writable, uninitialized storage for one value."]
-    #[inline]
-    unsafe fn initialize_at(destination: *mut Self) {
-        unsafe { destination.write(Self::default()) };
-    }
 }
 impl resource_sealed::ValueStorage for () {}
 impl<T: NativeResource> ResourceValueStorage<T> for () {
@@ -482,45 +476,22 @@ impl<T: NativeResource> ResourceValueStorage<T> for () {
     }
 }
 #[doc(hidden)]
-pub struct InlineResourceValue<T: NativeResource, D = ()> {
-    value: std::cell::UnsafeCell<std::mem::MaybeUninit<T>>,
-    _retained: std::cell::UnsafeCell<D>,
-}
-impl<T: NativeResource, D> resource_sealed::ValueStorage for InlineResourceValue<T, D> {}
-impl<T: NativeResource, D: Default> Default for InlineResourceValue<T, D> {
+pub struct InlineResourceValue<T: NativeResource>(std::cell::UnsafeCell<std::mem::MaybeUninit<T>>);
+impl<T: NativeResource> resource_sealed::ValueStorage for InlineResourceValue<T> {}
+impl<T: NativeResource> Default for InlineResourceValue<T> {
     fn default() -> Self {
-        Self {
-            value: std::cell::UnsafeCell::new(std::mem::MaybeUninit::uninit()),
-            _retained: std::cell::UnsafeCell::new(D::default()),
-        }
+        Self(std::cell::UnsafeCell::new(std::mem::MaybeUninit::uninit()))
     }
 }
-impl<T: NativeResource, D: Default> ResourceValueStorage<T> for InlineResourceValue<T, D> {
+impl<T: NativeResource> ResourceValueStorage<T> for InlineResourceValue<T> {
     const INLINE: bool = true;
-    #[inline]
-    unsafe fn initialize_at(destination: *mut Self) {
-        let retained = D::default();
-        unsafe { std::ptr::addr_of_mut!((*destination)._retained).write(std::cell::UnsafeCell::new(retained)) };
-    }
     #[inline(always)]
     fn as_mut_ptr(&self) -> *mut T {
-        self.value.get().cast()
+        self.0.get().cast()
     }
 }
-unsafe impl<T: NativeResource<Policy = SharedResource>, D: Send> Send for InlineResourceValue<T, D> {}
-unsafe impl<T: NativeResource<Policy = SharedResource>, D: Send + Sync> Sync for InlineResourceValue<T, D> {}
-#[doc = " Retained data for an owner whose native allocation stays in C."]
-#[doc(hidden)]
-#[derive(Default)]
-pub struct RetainedResourceValue<D>(D);
-impl<D> resource_sealed::ValueStorage for RetainedResourceValue<D> {}
-impl<T: NativeResource, D: Default> ResourceValueStorage<T> for RetainedResourceValue<D> {
-    const INLINE: bool = false;
-    #[inline]
-    fn as_mut_ptr(&self) -> *mut T {
-        std::ptr::null_mut()
-    }
-}
+unsafe impl<T: NativeResource<Policy = SharedResource>> Send for InlineResourceValue<T> {}
+unsafe impl<T: NativeResource<Policy = SharedResource>> Sync for InlineResourceValue<T> {}
 #[doc = " Native operations can invalidate this allocation, so read shared state."]
 #[doc(hidden)]
 pub struct ReloadPointer<V = ()>(std::marker::PhantomData<V>);
@@ -701,38 +672,13 @@ impl<T: NativeResource> CResource<T> {
     pub(crate) fn owned_value(value: T) -> Self {
         Self::owned_value_with_cleanup(value, None)
     }
-    #[inline]
-    #[allow(dead_code)]
-    pub(crate) fn native_with_retained(
-        resource: *mut T,
-        cleanup: CleanupBox<T>,
-        retain: impl FnOnce(&mut ManagedCResource<T>),
-    ) -> Self {
-        let allocation = ResourceRef::<ManagedCResource<T>>::new_uninit();
-        let destination = ResourceRef::as_ptr(&allocation)
-            .cast_mut()
-            .cast::<ManagedCResource<T>>();
-        let owner = unsafe {
-            ManagedCResource::initialize_at(destination, resource, Some(cleanup), false);
-            allocation.assume_init()
-        };
-        retain(unsafe { &mut *destination });
-        Self::new(owner)
-    }
     #[doc = " Native cleanup must leave the struct allocated. For inline storage, it must"]
     #[doc = " succeed without unwinding or retaining the struct pointer."]
     #[inline]
     #[allow(dead_code)]
     pub(crate) fn owned_value_with_cleanup(value: T, cleanup: Option<CleanupBox<T>>) -> Self {
         if <<T::Pointer as ResourcePointer<T>>::Value as ResourceValueStorage<T>>::INLINE {
-            let allocation = ResourceRef::<ManagedCResource<T>>::new_uninit();
-            let destination = ResourceRef::as_ptr(&allocation)
-                .cast_mut()
-                .cast::<ManagedCResource<T>>();
-            let owner = unsafe {
-                ManagedCResource::<T>::initialize_at(destination, std::ptr::null_mut(), cleanup, true);
-                allocation.assume_init()
-            };
+            let owner = ResourceRef::new(ManagedCResource::<T>::with_pointer(std::ptr::null_mut(), cleanup, true));
             let pointer = owner.inline_value.as_mut_ptr();
             unsafe { pointer.write(value) };
             owner.set_resource(pointer);
@@ -1069,35 +1015,18 @@ impl<T: NativeResource> ManagedCResource<T> {
         Ok(Self::with_pointer(resource, cleanup, cleanup_struct))
     }
     fn with_pointer(resource: *mut T, cleanup: Option<CleanupBox<T>>, cleanup_struct: bool) -> Self {
-        let mut value = std::mem::MaybeUninit::<Self>::uninit();
-        unsafe {
-            Self::initialize_at(value.as_mut_ptr(), resource, cleanup, cleanup_struct);
-            value.assume_init()
-        }
-    }
-    #[inline]
-    unsafe fn initialize_at(
-        destination: *mut Self,
-        resource: *mut T,
-        cleanup: Option<CleanupBox<T>>,
-        cleanup_struct: bool,
-    ) {
-        let manual_close_required = cleanup.is_none() && !cleanup_struct;
-        unsafe {
-            <<T::Pointer as ResourcePointer<T>>::Value as ResourceValueStorage<T>>::initialize_at(
-                std::ptr::addr_of_mut!((*destination).inline_value),
-            );
-            std::ptr::addr_of_mut!((*destination).resource).write(std::sync::atomic::AtomicPtr::new(resource));
-            std::ptr::addr_of_mut!((*destination).cleanup).write(std::sync::Mutex::new(cleanup));
-            std::ptr::addr_of_mut!((*destination).cleanup_struct).write(cleanup_struct);
-            std::ptr::addr_of_mut!((*destination).manual_close_required).write(manual_close_required);
-            std::ptr::addr_of_mut!((*destination).close_already_called)
-                .write(std::sync::atomic::AtomicBool::new(false));
-            std::ptr::addr_of_mut!((*destination).resource_released).write(std::sync::atomic::AtomicBool::new(false));
-            std::ptr::addr_of_mut!((*destination).dependencies).write(std::sync::Mutex::new(Vec::new()));
-            std::ptr::addr_of_mut!((*destination).frozen).write(std::sync::atomic::AtomicBool::new(false));
-            std::ptr::addr_of_mut!((*destination).operation).write(std::sync::atomic::AtomicBool::new(false));
-            std::ptr::addr_of_mut!((*destination).started).write(std::sync::atomic::AtomicBool::new(false));
+        Self {
+            resource: std::sync::atomic::AtomicPtr::new(resource),
+            manual_close_required: cleanup.is_none() && !cleanup_struct,
+            cleanup: std::sync::Mutex::new(cleanup),
+            cleanup_struct,
+            close_already_called: std::sync::atomic::AtomicBool::new(false),
+            resource_released: std::sync::atomic::AtomicBool::new(false),
+            dependencies: std::sync::Mutex::new(Vec::new()),
+            frozen: std::sync::atomic::AtomicBool::new(false),
+            operation: std::sync::atomic::AtomicBool::new(false),
+            started: std::sync::atomic::AtomicBool::new(false),
+            inline_value: Default::default(),
         }
     }
     pub(crate) fn initialise(init: impl FnOnce(*mut *mut T) -> i32) -> Result<*mut T, AeronCError> {
@@ -2219,10 +2148,6 @@ impl ControlMode {
 pub(crate) mod test_alloc {
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
-    use std::env;
-    use std::fs::OpenOptions;
-    #[allow(unused_imports)]
-    use std::os::unix::fs::OpenOptionsExt;
     use std::sync::atomic::{AtomicIsize, Ordering};
     thread_local! { static TRACK_EVENTS : Cell < bool > = const { Cell :: new (false) } ; static ALLOCATION_EVENTS : Cell < usize > = const { Cell :: new (0) } ; }
     fn record_event() {
@@ -2235,6 +2160,10 @@ pub(crate) mod test_alloc {
     #[doc = " Count allocations and reallocations on this thread, including temporary"]
     #[doc = " allocations freed before the callback returns. Other test threads do not count."]
     pub fn assert_no_heap_allocation(callback: impl FnOnce()) {
+        assert_heap_allocations(0, callback);
+    }
+    #[doc = " Assert the exact number of allocation and reallocation calls on this thread."]
+    pub fn assert_heap_allocations(expected: usize, callback: impl FnOnce()) {
         struct Restore(bool);
         impl Drop for Restore {
             fn drop(&mut self) {
@@ -2247,14 +2176,30 @@ pub(crate) mod test_alloc {
         drop(restore);
         assert_eq!(
             ALLOCATION_EVENTS.with(Cell::get) - before,
-            0,
-            "unexpected heap allocation"
+            expected,
+            "unexpected heap allocation count"
         );
     }
     #[test]
     #[should_panic(expected = "unexpected heap allocation")]
     fn event_counter_detects_an_allocation_freed_inside_the_callback() {
         assert_no_heap_allocation(|| drop(std::hint::black_box(Box::new(42_u64))));
+    }
+    #[test]
+    fn event_counter_counts_allocations_and_reallocations_before_free() {
+        assert_heap_allocations(2, || {
+            let mut bytes = Vec::<u8>::with_capacity(1);
+            bytes.reserve_exact(16);
+            drop(std::hint::black_box(bytes));
+        });
+    }
+    #[test]
+    #[should_panic(expected = "unexpected heap allocation count")]
+    fn event_counter_rejects_one_extra_temporary_allocation() {
+        assert_heap_allocations(1, || {
+            drop(std::hint::black_box(Box::new(1_u64)));
+            drop(std::hint::black_box(Box::new(2_u64)));
+        });
     }
     #[doc = " A global allocator that tracks the net allocation count."]
     #[doc = " Used mainly for testing memory leaks or unintended allocations."]
@@ -2296,54 +2241,6 @@ pub(crate) mod test_alloc {
     #[doc = " Returns the current number of net allocations"]
     pub fn current_allocs() -> isize {
         GLOBAL.current()
-    }
-    #[doc = " Asserts that no allocations occur within the provided closure."]
-    #[doc = " A file lock serializes access across threads and tests."]
-    pub fn assert_no_allocation<F: FnOnce()>(f: F) {
-        let tmp = env::temp_dir().join("rusteron_allocation.lck");
-        #[cfg(unix)]
-        let file = {
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .mode(0o600)
-                .open(&tmp)
-                .expect("Failed to open allocation lock file")
-        };
-        #[cfg(not(unix))]
-        let file = {
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .open(&tmp)
-                .expect("Failed to open allocation lock file")
-        };
-        let mut lock = fd_lock::RwLock::new(file);
-        let lock = lock.write().expect("Failed to acquire file lock");
-        let mut before = current_allocs();
-        let settle_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        loop {
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            let now = current_allocs();
-            if now == before || std::time::Instant::now() > settle_deadline {
-                before = now;
-                break;
-            }
-            before = now;
-        }
-        f();
-        let after = current_allocs();
-        let diff = (after - before).abs();
-        assert!(
-            diff < 50,
-            "Expected no allocation leak, but alloc count changed from {} to {} (diff {})",
-            before,
-            after,
-            diff
-        );
-        drop(lock)
     }
 }
 #[allow(dead_code)]
@@ -3122,29 +3019,20 @@ mod coallocated_storage_tests {
         }
     }
     struct ReloadedValue(std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>);
-    struct RetainedValue(std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>);
     unsafe impl NativeResource for ReloadedValue {
         type Policy = LocalResource;
-        type Pointer = ReloadPointer<InlineResourceValue<Self, Option<RetainedValue>>>;
+        type Pointer = ReloadPointer<InlineResourceValue<Self>>;
     }
     impl Drop for ReloadedValue {
         fn drop(&mut self) {
             self.0.borrow_mut().push("native");
         }
     }
-    impl Drop for RetainedValue {
-        fn drop(&mut self) {
-            self.0.borrow_mut().push("retained");
-        }
-    }
     #[test]
-    fn inline_retained_data_outlives_native_drop_and_reloaded_clones_observe_owner_state() {
+    fn reloaded_inline_clones_observe_owner_state() {
         let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let value = CResource::owned_value(ReloadedValue(events.clone()));
         let pointer = value.get();
-        unsafe {
-            *value.0.inline_value._retained.get() = Some(RetainedValue(events.clone()));
-        }
         let copy = Box::new(value.clone());
         value.0.set_resource(std::ptr::null_mut());
         assert!(value.get().is_null());
@@ -3154,7 +3042,7 @@ mod coallocated_storage_tests {
         assert!(events.borrow().is_empty());
         assert_eq!(copy.get(), pointer);
         drop(copy);
-        assert_eq!(&*events.borrow(), &["native", "retained"]);
+        assert_eq!(&*events.borrow(), &["native"]);
     }
     #[test]
     fn inline_cleanup_runs_before_value_drop_and_only_once() {
@@ -3190,41 +3078,6 @@ mod coallocated_storage_tests {
             assert_eq!(cleanups.load(Ordering::Relaxed), 1);
             assert_eq!(drops.load(Ordering::Relaxed), 1);
         }
-    }
-    #[test]
-    fn retained_default_panic_drops_native_value_and_cleanup_capture() {
-        struct Panics;
-        impl Default for Panics {
-            fn default() -> Self {
-                panic!("retained default");
-            }
-        }
-        struct Tracked(std::rc::Rc<std::cell::Cell<usize>>);
-        impl Drop for Tracked {
-            fn drop(&mut self) {
-                self.0.set(self.0.get() + 1);
-            }
-        }
-        unsafe impl NativeResource for Tracked {
-            type Policy = LocalResource;
-            type Pointer = ReloadPointer<InlineResourceValue<Self, Panics>>;
-        }
-        let drops = std::rc::Rc::new(std::cell::Cell::new(0));
-        let captured = std::rc::Rc::new(());
-        let weak = std::rc::Rc::downgrade(&captured);
-        let value = Tracked(drops.clone());
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            CResource::owned_value_with_cleanup(
-                value,
-                Some(Box::new(move |_| {
-                    let _ = &captured;
-                    0
-                })),
-            )
-        }));
-        assert!(result.is_err());
-        assert_eq!(drops.get(), 1);
-        assert!(weak.upgrade().is_none());
     }
     #[test]
     fn zero_sized_values_drop_once_and_native_handles_reserve_no_inline_bytes() {
@@ -3413,7 +3266,7 @@ mod direct_dependency_tests {
         assert!(weak.upgrade().is_none());
     }
     #[test]
-    fn retained_native_data_drops_after_cleanup_even_when_retention_panics() {
+    fn native_cleanup_precedes_parent_dependencies_on_drop_and_unwind() {
         struct Parent(std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>);
         impl Drop for Parent {
             fn drop(&mut self) {
@@ -3423,29 +3276,28 @@ mod direct_dependency_tests {
         struct Native;
         unsafe impl NativeResource for Native {
             type Policy = LocalResource;
-            type Pointer = ReloadPointer<RetainedResourceValue<Option<Parent>>>;
+            type Pointer = ReloadPointer;
         }
         for panic in [false, true] {
             let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
             let native_events = events.clone();
             let parent = Parent(events.clone());
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let value = CResource::native_with_retained(
+                let value = CResource::new(Arc::new(ManagedCResource::with_pointer(
                     Box::into_raw(Box::new(Native)),
-                    Box::new(move |pointer| {
+                    Some(Box::new(move |pointer| {
                         native_events.borrow_mut().push("native");
                         unsafe {
                             drop(Box::from_raw(*pointer));
                         }
                         0
-                    }),
-                    |owner| {
-                        owner.inline_value.0 = Some(parent);
-                        if panic {
-                            panic!("retention failed");
-                        }
-                    },
-                );
+                    })),
+                    false,
+                )));
+                value.add_dependency(parent);
+                if panic {
+                    panic!("after retaining parent");
+                }
                 let remaining = value.clone();
                 drop(value);
                 assert!(events.borrow().is_empty());
@@ -3928,9 +3780,9 @@ mod aeron_agent_runner_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronAgentRunner::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronAgentRunner::new_zeroed_on_stack() });
             }
         });
     }
@@ -4163,18 +4015,24 @@ mod aeron_archive_recording_position_key_layout_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronArchiveRecordingPositionKeyLayout::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronArchiveRecordingPositionKeyLayout::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage =
+            <<aeron_archive_recording_position_key_layout_t as NativeResource>::Pointer as ResourcePointer<
+                aeron_archive_recording_position_key_layout_t,
+            >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_archive_recording_position_key_layout_t>>::INLINE
+            && std::mem::size_of::<aeron_archive_recording_position_key_layout_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronArchiveRecordingPositionKeyLayout::default();
+                std::hint::black_box(AeronArchiveRecordingPositionKeyLayout::default());
             }
         });
     }
@@ -6020,9 +5878,9 @@ mod aeron_async_destination_by_id_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronAsyncDestinationById::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronAsyncDestinationById::new_zeroed_on_stack() });
             }
         });
     }
@@ -6942,9 +6800,9 @@ mod aeron_atomic_counter_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronAtomicCounter::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronAtomicCounter::new_zeroed_on_stack() });
             }
         });
     }
@@ -7171,18 +7029,23 @@ mod aeron_broadcast_descriptor_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronBroadcastDescriptor::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronBroadcastDescriptor::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<aeron_broadcast_descriptor_t as NativeResource>::Pointer as ResourcePointer<
+            aeron_broadcast_descriptor_t,
+        >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_broadcast_descriptor_t>>::INLINE
+            && std::mem::size_of::<aeron_broadcast_descriptor_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronBroadcastDescriptor::default();
+                std::hint::black_box(AeronBroadcastDescriptor::default());
             }
         });
     }
@@ -7395,18 +7258,23 @@ mod aeron_broadcast_record_descriptor_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronBroadcastRecordDescriptor::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronBroadcastRecordDescriptor::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<aeron_broadcast_record_descriptor_t as NativeResource>::Pointer as ResourcePointer<
+            aeron_broadcast_record_descriptor_t,
+        >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_broadcast_record_descriptor_t>>::INLINE
+            && std::mem::size_of::<aeron_broadcast_record_descriptor_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronBroadcastRecordDescriptor::default();
+                std::hint::black_box(AeronBroadcastRecordDescriptor::default());
             }
         });
     }
@@ -7721,16 +7589,12 @@ mod aeron_broadcast_transmitter_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronBroadcastTransmitter::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronBroadcastTransmitter::new_zeroed_on_stack() });
             }
         });
     }
-}
-unsafe impl NativeResource for aeron_buffer_claim_t {
-    type Policy = LocalResource;
-    type Pointer = CachedPointer<Self, InlineResourceValue<Self>>;
 }
 #[doc = "Structure used to hold information for a try_claim function call."]
 #[derive(Clone)]
@@ -7976,18 +7840,22 @@ mod aeron_buffer_claim_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronBufferClaim::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronBufferClaim::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage =
+            <<aeron_buffer_claim_t as NativeResource>::Pointer as ResourcePointer<aeron_buffer_claim_t>>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_buffer_claim_t>>::INLINE
+            && std::mem::size_of::<aeron_buffer_claim_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronBufferClaim::default();
+                std::hint::black_box(AeronBufferClaim::default());
             }
         });
     }
@@ -8212,18 +8080,24 @@ mod aeron_channel_endpoint_status_key_layout_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronChannelEndpointStatusKeyLayout::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronChannelEndpointStatusKeyLayout::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage =
+            <<aeron_channel_endpoint_status_key_layout_t as NativeResource>::Pointer as ResourcePointer<
+                aeron_channel_endpoint_status_key_layout_t,
+            >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_channel_endpoint_status_key_layout_t>>::INLINE
+            && std::mem::size_of::<aeron_channel_endpoint_status_key_layout_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronChannelEndpointStatusKeyLayout::default();
+                std::hint::black_box(AeronChannelEndpointStatusKeyLayout::default());
             }
         });
     }
@@ -8374,9 +8248,9 @@ mod aeron_client_registering_resource_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronClientRegisteringResource::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronClientRegisteringResource::new_zeroed_on_stack() });
             }
         });
     }
@@ -8637,9 +8511,9 @@ mod aeron_client_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronClient::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronClient::new_zeroed_on_stack() });
             }
         });
     }
@@ -8829,18 +8703,22 @@ mod aeron_client_timeout_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronClientTimeout::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronClientTimeout::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage =
+            <<aeron_client_timeout_t as NativeResource>::Pointer as ResourcePointer<aeron_client_timeout_t>>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_client_timeout_t>>::INLINE
+            && std::mem::size_of::<aeron_client_timeout_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronClientTimeout::default();
+                std::hint::black_box(AeronClientTimeout::default());
             }
         });
     }
@@ -9375,18 +9253,22 @@ mod aeron_cnc_constants_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronCncConstants::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronCncConstants::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage =
+            <<aeron_cnc_constants_t as NativeResource>::Pointer as ResourcePointer<aeron_cnc_constants_t>>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_cnc_constants_t>>::INLINE
+            && std::mem::size_of::<aeron_cnc_constants_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronCncConstants::default();
+                std::hint::black_box(AeronCncConstants::default());
             }
         });
     }
@@ -9665,18 +9547,22 @@ mod aeron_cnc_metadata_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronCncMetadata::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronCncMetadata::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage =
+            <<aeron_cnc_metadata_t as NativeResource>::Pointer as ResourcePointer<aeron_cnc_metadata_t>>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_cnc_metadata_t>>::INLINE
+            && std::mem::size_of::<aeron_cnc_metadata_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronCncMetadata::default();
+                std::hint::black_box(AeronCncMetadata::default());
             }
         });
     }
@@ -12233,18 +12119,23 @@ mod aeron_correlated_command_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronCorrelatedCommand::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronCorrelatedCommand::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<aeron_correlated_command_t as NativeResource>::Pointer as ResourcePointer<
+            aeron_correlated_command_t,
+        >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_correlated_command_t>>::INLINE
+            && std::mem::size_of::<aeron_correlated_command_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronCorrelatedCommand::default();
+                std::hint::black_box(AeronCorrelatedCommand::default());
             }
         });
     }
@@ -12446,18 +12337,22 @@ mod aeron_counter_command_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronCounterCommand::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronCounterCommand::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage =
+            <<aeron_counter_command_t as NativeResource>::Pointer as ResourcePointer<aeron_counter_command_t>>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_counter_command_t>>::INLINE
+            && std::mem::size_of::<aeron_counter_command_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronCounterCommand::default();
+                std::hint::black_box(AeronCounterCommand::default());
             }
         });
     }
@@ -12664,18 +12559,23 @@ mod aeron_counter_constants_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronCounterConstants::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronCounterConstants::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<aeron_counter_constants_t as NativeResource>::Pointer as ResourcePointer<
+            aeron_counter_constants_t,
+        >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_counter_constants_t>>::INLINE
+            && std::mem::size_of::<aeron_counter_constants_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronCounterConstants::default();
+                std::hint::black_box(AeronCounterConstants::default());
             }
         });
     }
@@ -12872,18 +12772,22 @@ mod aeron_counter_link_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronCounterLink::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronCounterLink::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage =
+            <<aeron_counter_link_t as NativeResource>::Pointer as ResourcePointer<aeron_counter_link_t>>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_counter_link_t>>::INLINE
+            && std::mem::size_of::<aeron_counter_link_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronCounterLink::default();
+                std::hint::black_box(AeronCounterLink::default());
             }
         });
     }
@@ -13129,18 +13033,23 @@ mod aeron_counter_metadata_descriptor_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronCounterMetadataDescriptor::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronCounterMetadataDescriptor::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<aeron_counter_metadata_descriptor_t as NativeResource>::Pointer as ResourcePointer<
+            aeron_counter_metadata_descriptor_t,
+        >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_counter_metadata_descriptor_t>>::INLINE
+            && std::mem::size_of::<aeron_counter_metadata_descriptor_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronCounterMetadataDescriptor::default();
+                std::hint::black_box(AeronCounterMetadataDescriptor::default());
             }
         });
     }
@@ -13598,18 +13507,22 @@ mod aeron_counter_update_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronCounterUpdate::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronCounterUpdate::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage =
+            <<aeron_counter_update_t as NativeResource>::Pointer as ResourcePointer<aeron_counter_update_t>>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_counter_update_t>>::INLINE
+            && std::mem::size_of::<aeron_counter_update_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronCounterUpdate::default();
+                std::hint::black_box(AeronCounterUpdate::default());
             }
         });
     }
@@ -13844,18 +13757,23 @@ mod aeron_counter_value_descriptor_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronCounterValueDescriptor::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronCounterValueDescriptor::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<aeron_counter_value_descriptor_t as NativeResource>::Pointer as ResourcePointer<
+            aeron_counter_value_descriptor_t,
+        >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_counter_value_descriptor_t>>::INLINE
+            && std::mem::size_of::<aeron_counter_value_descriptor_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronCounterValueDescriptor::default();
+                std::hint::black_box(AeronCounterValueDescriptor::default());
             }
         });
     }
@@ -14521,9 +14439,9 @@ mod aeron_counters_manager_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronCountersManager::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronCountersManager::new_zeroed_on_stack() });
             }
         });
     }
@@ -14768,9 +14686,9 @@ mod aeron_counters_reader_buffers_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronCountersReaderBuffers::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronCountersReaderBuffers::new_zeroed_on_stack() });
             }
         });
     }
@@ -15193,7 +15111,7 @@ impl<S: ResourceStorage<aeron_counters_reader_t>> AeronCountersReader<S> {
     #[doc = " \n - `registration_id` pointer for value to be set on success."]
     pub fn counter_registration_id(&self, counter_id: i32) -> Result<i64, AeronCError> {
         unsafe {
-            let mut mut_result = std::mem::MaybeUninit::<i64>::uninit();
+            let mut mut_result: i64 = Default::default();
             #[cfg(feature = "log-c-bindings")]
             log::info!(
                 "{}({})",
@@ -15205,17 +15123,13 @@ impl<S: ResourceStorage<aeron_counters_reader_t>> AeronCountersReader<S> {
                 ]
                 .join(", ")
             );
-            let err_code = aeron_counters_reader_counter_registration_id(
-                self.get_inner(),
-                counter_id.into(),
-                mut_result.as_mut_ptr(),
-            );
+            let err_code =
+                aeron_counters_reader_counter_registration_id(self.get_inner(), counter_id.into(), &mut mut_result);
             if err_code < 0 {
                 #[cfg(feature = "log-c-bindings")]
                 log::info!("  -> err_code = {:?}", err_code);
                 return Err(AeronCError::from_code(err_code));
             }
-            let mut_result = mut_result.assume_init();
             #[cfg(feature = "log-c-bindings")]
             log::info!("  -> err_code = {:?}, result = {:?}", err_code, mut_result);
             Ok(mut_result)
@@ -15229,7 +15143,7 @@ impl<S: ResourceStorage<aeron_counters_reader_t>> AeronCountersReader<S> {
     #[doc = " \n - `owner_id`        pointer for value to be set on success."]
     pub fn counter_owner_id(&self, counter_id: i32) -> Result<i64, AeronCError> {
         unsafe {
-            let mut mut_result = std::mem::MaybeUninit::<i64>::uninit();
+            let mut mut_result: i64 = Default::default();
             #[cfg(feature = "log-c-bindings")]
             log::info!(
                 "{}({})",
@@ -15241,14 +15155,12 @@ impl<S: ResourceStorage<aeron_counters_reader_t>> AeronCountersReader<S> {
                 ]
                 .join(", ")
             );
-            let err_code =
-                aeron_counters_reader_counter_owner_id(self.get_inner(), counter_id.into(), mut_result.as_mut_ptr());
+            let err_code = aeron_counters_reader_counter_owner_id(self.get_inner(), counter_id.into(), &mut mut_result);
             if err_code < 0 {
                 #[cfg(feature = "log-c-bindings")]
                 log::info!("  -> err_code = {:?}", err_code);
                 return Err(AeronCError::from_code(err_code));
             }
-            let mut_result = mut_result.assume_init();
             #[cfg(feature = "log-c-bindings")]
             log::info!("  -> err_code = {:?}, result = {:?}", err_code, mut_result);
             Ok(mut_result)
@@ -15263,7 +15175,7 @@ impl<S: ResourceStorage<aeron_counters_reader_t>> AeronCountersReader<S> {
     #[doc = " \n - `reference_id`    pointer for value to be set on success."]
     pub fn counter_reference_id(&self, counter_id: i32) -> Result<i64, AeronCError> {
         unsafe {
-            let mut mut_result = std::mem::MaybeUninit::<i64>::uninit();
+            let mut mut_result: i64 = Default::default();
             #[cfg(feature = "log-c-bindings")]
             log::info!(
                 "{}({})",
@@ -15275,17 +15187,13 @@ impl<S: ResourceStorage<aeron_counters_reader_t>> AeronCountersReader<S> {
                 ]
                 .join(", ")
             );
-            let err_code = aeron_counters_reader_counter_reference_id(
-                self.get_inner(),
-                counter_id.into(),
-                mut_result.as_mut_ptr(),
-            );
+            let err_code =
+                aeron_counters_reader_counter_reference_id(self.get_inner(), counter_id.into(), &mut mut_result);
             if err_code < 0 {
                 #[cfg(feature = "log-c-bindings")]
                 log::info!("  -> err_code = {:?}", err_code);
                 return Err(AeronCError::from_code(err_code));
             }
-            let mut_result = mut_result.assume_init();
             #[cfg(feature = "log-c-bindings")]
             log::info!("  -> err_code = {:?}, result = {:?}", err_code, mut_result);
             Ok(mut_result)
@@ -15299,7 +15207,7 @@ impl<S: ResourceStorage<aeron_counters_reader_t>> AeronCountersReader<S> {
     #[doc = " \n - `state` out pointer for the current state to be stored in."]
     pub fn counter_state(&self, counter_id: i32) -> Result<i32, AeronCError> {
         unsafe {
-            let mut mut_result = std::mem::MaybeUninit::<i32>::uninit();
+            let mut mut_result: i32 = Default::default();
             #[cfg(feature = "log-c-bindings")]
             log::info!(
                 "{}({})",
@@ -15311,14 +15219,12 @@ impl<S: ResourceStorage<aeron_counters_reader_t>> AeronCountersReader<S> {
                 ]
                 .join(", ")
             );
-            let err_code =
-                aeron_counters_reader_counter_state(self.get_inner(), counter_id.into(), mut_result.as_mut_ptr());
+            let err_code = aeron_counters_reader_counter_state(self.get_inner(), counter_id.into(), &mut mut_result);
             if err_code < 0 {
                 #[cfg(feature = "log-c-bindings")]
                 log::info!("  -> err_code = {:?}", err_code);
                 return Err(AeronCError::from_code(err_code));
             }
-            let mut_result = mut_result.assume_init();
             #[cfg(feature = "log-c-bindings")]
             log::info!("  -> err_code = {:?}, result = {:?}", err_code, mut_result);
             Ok(mut_result)
@@ -15331,7 +15237,7 @@ impl<S: ResourceStorage<aeron_counters_reader_t>> AeronCountersReader<S> {
 - `counter_id` to find"]
     pub fn counter_type_id(&self, counter_id: i32) -> Result<i32, AeronCError> {
         unsafe {
-            let mut mut_result = std::mem::MaybeUninit::<i32>::uninit();
+            let mut mut_result: i32 = Default::default();
             #[cfg(feature = "log-c-bindings")]
             log::info!(
                 "{}({})",
@@ -15343,14 +15249,12 @@ impl<S: ResourceStorage<aeron_counters_reader_t>> AeronCountersReader<S> {
                 ]
                 .join(", ")
             );
-            let err_code =
-                aeron_counters_reader_counter_type_id(self.get_inner(), counter_id.into(), mut_result.as_mut_ptr());
+            let err_code = aeron_counters_reader_counter_type_id(self.get_inner(), counter_id.into(), &mut mut_result);
             if err_code < 0 {
                 #[cfg(feature = "log-c-bindings")]
                 log::info!("  -> err_code = {:?}", err_code);
                 return Err(AeronCError::from_code(err_code));
             }
-            let mut_result = mut_result.assume_init();
             #[cfg(feature = "log-c-bindings")]
             log::info!("  -> err_code = {:?}, result = {:?}", err_code, mut_result);
             Ok(mut_result)
@@ -15398,7 +15302,7 @@ impl<S: ResourceStorage<aeron_counters_reader_t>> AeronCountersReader<S> {
     #[doc = " \n - `deadline_ms` output value to store the deadline."]
     pub fn free_for_reuse_deadline_ms(&self, counter_id: i32) -> Result<i64, AeronCError> {
         unsafe {
-            let mut mut_result = std::mem::MaybeUninit::<i64>::uninit();
+            let mut mut_result: i64 = Default::default();
             #[cfg(feature = "log-c-bindings")]
             log::info!(
                 "{}({})",
@@ -15410,17 +15314,13 @@ impl<S: ResourceStorage<aeron_counters_reader_t>> AeronCountersReader<S> {
                 ]
                 .join(", ")
             );
-            let err_code = aeron_counters_reader_free_for_reuse_deadline_ms(
-                self.get_inner(),
-                counter_id.into(),
-                mut_result.as_mut_ptr(),
-            );
+            let err_code =
+                aeron_counters_reader_free_for_reuse_deadline_ms(self.get_inner(), counter_id.into(), &mut mut_result);
             if err_code < 0 {
                 #[cfg(feature = "log-c-bindings")]
                 log::info!("  -> err_code = {:?}", err_code);
                 return Err(AeronCError::from_code(err_code));
             }
-            let mut_result = mut_result.assume_init();
             #[cfg(feature = "log-c-bindings")]
             log::info!("  -> err_code = {:?}, result = {:?}", err_code, mut_result);
             Ok(mut_result)
@@ -15718,18 +15618,23 @@ mod aeron_data_header_as_longs_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronDataHeaderAsLongs::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronDataHeaderAsLongs::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<aeron_data_header_as_longs_t as NativeResource>::Pointer as ResourcePointer<
+            aeron_data_header_as_longs_t,
+        >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_data_header_as_longs_t>>::INLINE
+            && std::mem::size_of::<aeron_data_header_as_longs_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronDataHeaderAsLongs::default();
+                std::hint::black_box(AeronDataHeaderAsLongs::default());
             }
         });
     }
@@ -15961,18 +15866,22 @@ mod aeron_data_header_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronDataHeader::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronDataHeader::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage =
+            <<aeron_data_header_t as NativeResource>::Pointer as ResourcePointer<aeron_data_header_t>>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_data_header_t>>::INLINE
+            && std::mem::size_of::<aeron_data_header_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronDataHeader::default();
+                std::hint::black_box(AeronDataHeader::default());
             }
         });
     }
@@ -16238,9 +16147,9 @@ mod aeron_data_packet_dispatcher_stream_interest_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronDataPacketDispatcherStreamInterest::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronDataPacketDispatcherStreamInterest::new_zeroed_on_stack() });
             }
         });
     }
@@ -16969,9 +16878,9 @@ mod aeron_data_packet_dispatcher_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronDataPacketDispatcher::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronDataPacketDispatcher::new_zeroed_on_stack() });
             }
         });
     }
@@ -17281,9 +17190,9 @@ mod aeron_deque_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronDeque::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronDeque::new_zeroed_on_stack() });
             }
         });
     }
@@ -17503,18 +17412,23 @@ mod aeron_destination_by_id_command_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronDestinationByIdCommand::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronDestinationByIdCommand::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<aeron_destination_by_id_command_t as NativeResource>::Pointer as ResourcePointer<
+            aeron_destination_by_id_command_t,
+        >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_destination_by_id_command_t>>::INLINE
+            && std::mem::size_of::<aeron_destination_by_id_command_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronDestinationByIdCommand::default();
+                std::hint::black_box(AeronDestinationByIdCommand::default());
             }
         });
     }
@@ -17732,18 +17646,23 @@ mod aeron_destination_command_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronDestinationCommand::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronDestinationCommand::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<aeron_destination_command_t as NativeResource>::Pointer as ResourcePointer<
+            aeron_destination_command_t,
+        >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_destination_command_t>>::INLINE
+            && std::mem::size_of::<aeron_destination_command_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronDestinationCommand::default();
+                std::hint::black_box(AeronDestinationCommand::default());
             }
         });
     }
@@ -17998,9 +17917,9 @@ mod aeron_distinct_error_log_observation_list_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronDistinctErrorLogObservationList::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronDistinctErrorLogObservationList::new_zeroed_on_stack() });
             }
         });
     }
@@ -18334,9 +18253,9 @@ mod aeron_distinct_error_log_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronDistinctErrorLog::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronDistinctErrorLog::new_zeroed_on_stack() });
             }
         });
     }
@@ -18583,18 +18502,23 @@ mod aeron_distinct_observation_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronDistinctObservation::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronDistinctObservation::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<aeron_distinct_observation_t as NativeResource>::Pointer as ResourcePointer<
+            aeron_distinct_observation_t,
+        >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_distinct_observation_t>>::INLINE
+            && std::mem::size_of::<aeron_distinct_observation_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronDistinctObservation::default();
+                std::hint::black_box(AeronDistinctObservation::default());
             }
         });
     }
@@ -18746,9 +18670,9 @@ mod aeron_dl_loaded_libs_state_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronDlLoadedLibsState::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronDlLoadedLibsState::new_zeroed_on_stack() });
             }
         });
     }
@@ -19030,9 +18954,9 @@ mod aeron_driver_conductor_client_command_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronDriverConductorClientCommand::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronDriverConductorClientCommand::new_zeroed_on_stack() });
             }
         });
     }
@@ -19291,9 +19215,9 @@ mod aeron_driver_conductor_driver_command_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronDriverConductorDriverCommand::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronDriverConductorDriverCommand::new_zeroed_on_stack() });
             }
         });
     }
@@ -19889,9 +19813,9 @@ mod aeron_driver_conductor_proxy_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronDriverConductorProxy::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronDriverConductorProxy::new_zeroed_on_stack() });
             }
         });
     }
@@ -22342,9 +22266,9 @@ mod aeron_driver_conductor_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronDriverConductor::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronDriverConductor::new_zeroed_on_stack() });
             }
         });
     }
@@ -22589,9 +22513,9 @@ mod aeron_driver_context_bindings_clientd_entry_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronDriverContextBindingsClientdEntry::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronDriverContextBindingsClientdEntry::new_zeroed_on_stack() });
             }
         });
     }
@@ -31290,9 +31214,9 @@ mod aeron_driver_managed_resource_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronDriverManagedResource::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronDriverManagedResource::new_zeroed_on_stack() });
             }
         });
     }
@@ -31538,9 +31462,9 @@ mod aeron_driver_native_resource_agent_command_result_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronDriverNativeResourceAgentCommandResult::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronDriverNativeResourceAgentCommandResult::new_zeroed_on_stack() });
             }
         });
     }
@@ -31828,9 +31752,11 @@ mod aeron_driver_native_resource_agent_proxy_cmd_free_log_buffer_t_allocation_te
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronDriverNativeResourceAgentProxyCmdFreeLogBuffer::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe {
+                    AeronDriverNativeResourceAgentProxyCmdFreeLogBuffer::new_zeroed_on_stack()
+                });
             }
         });
     }
@@ -32136,9 +32062,11 @@ mod aeron_driver_native_resource_agent_proxy_cmd_map_log_buffer_t_allocation_tes
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronDriverNativeResourceAgentProxyCmdMapLogBuffer::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe {
+                    AeronDriverNativeResourceAgentProxyCmdMapLogBuffer::new_zeroed_on_stack()
+                });
             }
         });
     }
@@ -32432,9 +32360,11 @@ mod aeron_driver_native_resource_agent_proxy_cmd_parse_channel_t_allocation_test
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronDriverNativeResourceAgentProxyCmdParseChannel::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe {
+                    AeronDriverNativeResourceAgentProxyCmdParseChannel::new_zeroed_on_stack()
+                });
             }
         });
     }
@@ -32716,9 +32646,11 @@ mod aeron_driver_native_resource_agent_proxy_cmd_resolve_address_t_allocation_te
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronDriverNativeResourceAgentProxyCmdResolveAddress::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe {
+                    AeronDriverNativeResourceAgentProxyCmdResolveAddress::new_zeroed_on_stack()
+                });
             }
         });
     }
@@ -33144,9 +33076,9 @@ mod aeron_driver_native_resource_agent_proxy_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronDriverNativeResourceAgentProxy::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronDriverNativeResourceAgentProxy::new_zeroed_on_stack() });
             }
         });
     }
@@ -33625,9 +33557,9 @@ mod aeron_driver_native_resource_agent_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronDriverNativeResourceAgent::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronDriverNativeResourceAgent::new_zeroed_on_stack() });
             }
         });
     }
@@ -33858,9 +33790,9 @@ mod aeron_driver_receiver_image_entry_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronDriverReceiverImageEntry::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronDriverReceiverImageEntry::new_zeroed_on_stack() });
             }
         });
     }
@@ -34171,9 +34103,9 @@ mod aeron_driver_receiver_pending_setup_entry_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronDriverReceiverPendingSetupEntry::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronDriverReceiverPendingSetupEntry::new_zeroed_on_stack() });
             }
         });
     }
@@ -34798,9 +34730,9 @@ mod aeron_driver_receiver_proxy_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronDriverReceiverProxy::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronDriverReceiverProxy::new_zeroed_on_stack() });
             }
         });
     }
@@ -35646,9 +35578,9 @@ mod aeron_driver_receiver_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronDriverReceiver::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronDriverReceiver::new_zeroed_on_stack() });
             }
         });
     }
@@ -35896,9 +35828,9 @@ mod aeron_driver_sender_network_publication_entry_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronDriverSenderNetworkPublicationEntry::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronDriverSenderNetworkPublicationEntry::new_zeroed_on_stack() });
             }
         });
     }
@@ -36355,9 +36287,9 @@ mod aeron_driver_sender_proxy_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronDriverSenderProxy::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronDriverSenderProxy::new_zeroed_on_stack() });
             }
         });
     }
@@ -37171,9 +37103,9 @@ mod aeron_driver_sender_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronDriverSender::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronDriverSender::new_zeroed_on_stack() });
             }
         });
     }
@@ -38112,18 +38044,23 @@ mod aeron_driver_uri_publication_params_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronDriverUriPublicationParams::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronDriverUriPublicationParams::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<aeron_driver_uri_publication_params_t as NativeResource>::Pointer as ResourcePointer<
+            aeron_driver_uri_publication_params_t,
+        >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_driver_uri_publication_params_t>>::INLINE
+            && std::mem::size_of::<aeron_driver_uri_publication_params_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronDriverUriPublicationParams::default();
+                std::hint::black_box(AeronDriverUriPublicationParams::default());
             }
         });
     }
@@ -38429,18 +38366,23 @@ mod aeron_driver_uri_subscription_params_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronDriverUriSubscriptionParams::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronDriverUriSubscriptionParams::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<aeron_driver_uri_subscription_params_t as NativeResource>::Pointer as ResourcePointer<
+            aeron_driver_uri_subscription_params_t,
+        >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_driver_uri_subscription_params_t>>::INLINE
+            && std::mem::size_of::<aeron_driver_uri_subscription_params_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronDriverUriSubscriptionParams::default();
+                std::hint::black_box(AeronDriverUriSubscriptionParams::default());
             }
         });
     }
@@ -38699,9 +38641,9 @@ mod aeron_duty_cycle_stall_tracker_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronDutyCycleStallTracker::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronDutyCycleStallTracker::new_zeroed_on_stack() });
             }
         });
     }
@@ -38947,9 +38889,9 @@ mod aeron_duty_cycle_tracker_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronDutyCycleTracker::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronDutyCycleTracker::new_zeroed_on_stack() });
             }
         });
     }
@@ -39171,9 +39113,9 @@ mod aeron_end_of_life_resource_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronEndOfLifeResource::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronEndOfLifeResource::new_zeroed_on_stack() });
             }
         });
     }
@@ -39413,18 +39355,22 @@ mod aeron_error_header_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronErrorHeader::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronErrorHeader::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage =
+            <<aeron_error_header_t as NativeResource>::Pointer as ResourcePointer<aeron_error_header_t>>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_error_header_t>>::INLINE
+            && std::mem::size_of::<aeron_error_header_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronErrorHeader::default();
+                std::hint::black_box(AeronErrorHeader::default());
             }
         });
     }
@@ -39640,18 +39586,22 @@ mod aeron_error_log_entry_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronErrorLogEntry::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronErrorLogEntry::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage =
+            <<aeron_error_log_entry_t as NativeResource>::Pointer as ResourcePointer<aeron_error_log_entry_t>>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_error_log_entry_t>>::INLINE
+            && std::mem::size_of::<aeron_error_log_entry_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronErrorLogEntry::default();
+                std::hint::black_box(AeronErrorLogEntry::default());
             }
         });
     }
@@ -39862,18 +39812,22 @@ mod aeron_error_response_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronErrorResponse::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronErrorResponse::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage =
+            <<aeron_error_response_t as NativeResource>::Pointer as ResourcePointer<aeron_error_response_t>>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_error_response_t>>::INLINE
+            && std::mem::size_of::<aeron_error_response_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronErrorResponse::default();
+                std::hint::black_box(AeronErrorResponse::default());
             }
         });
     }
@@ -40914,9 +40868,9 @@ mod aeron_feedback_delay_generator_state_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronFeedbackDelayGeneratorState::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronFeedbackDelayGeneratorState::new_zeroed_on_stack() });
             }
         });
     }
@@ -41118,18 +41072,23 @@ mod aeron_flow_control_max_options_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronFlowControlMaxOptions::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronFlowControlMaxOptions::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<aeron_flow_control_max_options_t as NativeResource>::Pointer as ResourcePointer<
+            aeron_flow_control_max_options_t,
+        >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_flow_control_max_options_t>>::INLINE
+            && std::mem::size_of::<aeron_flow_control_max_options_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronFlowControlMaxOptions::default();
+                std::hint::black_box(AeronFlowControlMaxOptions::default());
             }
         });
     }
@@ -41395,9 +41354,9 @@ mod aeron_flow_control_strategy_supplier_func_table_entry_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronFlowControlStrategySupplierFuncTableEntry::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronFlowControlStrategySupplierFuncTableEntry::new_zeroed_on_stack() });
             }
         });
     }
@@ -41981,18 +41940,23 @@ mod aeron_flow_control_tagged_options_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronFlowControlTaggedOptions::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronFlowControlTaggedOptions::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<aeron_flow_control_tagged_options_t as NativeResource>::Pointer as ResourcePointer<
+            aeron_flow_control_tagged_options_t,
+        >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_flow_control_tagged_options_t>>::INLINE
+            && std::mem::size_of::<aeron_flow_control_tagged_options_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronFlowControlTaggedOptions::default();
+                std::hint::black_box(AeronFlowControlTaggedOptions::default());
             }
         });
     }
@@ -42201,18 +42165,22 @@ mod aeron_frame_header_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronFrameHeader::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronFrameHeader::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage =
+            <<aeron_frame_header_t as NativeResource>::Pointer as ResourcePointer<aeron_frame_header_t>>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_frame_header_t>>::INLINE
+            && std::mem::size_of::<aeron_frame_header_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronFrameHeader::default();
+                std::hint::black_box(AeronFrameHeader::default());
             }
         });
     }
@@ -42441,18 +42409,24 @@ mod aeron_get_next_available_session_id_command_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronGetNextAvailableSessionIdCommand::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronGetNextAvailableSessionIdCommand::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage =
+            <<aeron_get_next_available_session_id_command_t as NativeResource>::Pointer as ResourcePointer<
+                aeron_get_next_available_session_id_command_t,
+            >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_get_next_available_session_id_command_t>>::INLINE
+            && std::mem::size_of::<aeron_get_next_available_session_id_command_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronGetNextAvailableSessionIdCommand::default();
+                std::hint::black_box(AeronGetNextAvailableSessionIdCommand::default());
             }
         });
     }
@@ -42709,9 +42683,9 @@ mod aeron_header_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronHeader::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronHeader::new_zeroed_on_stack() });
             }
         });
     }
@@ -42975,25 +42949,26 @@ mod aeron_header_values_frame_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronHeaderValuesFrame::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronHeaderValuesFrame::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<aeron_header_values_frame_t as NativeResource>::Pointer as ResourcePointer<
+            aeron_header_values_frame_t,
+        >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_header_values_frame_t>>::INLINE
+            && std::mem::size_of::<aeron_header_values_frame_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronHeaderValuesFrame::default();
+                std::hint::black_box(AeronHeaderValuesFrame::default());
             }
         });
     }
-}
-unsafe impl NativeResource for aeron_header_values_t {
-    type Policy = LocalResource;
-    type Pointer = CachedPointer<Self, InlineResourceValue<Self>>;
 }
 #[derive(Clone)]
 pub struct AeronHeaderValues<S: ResourceStorage<aeron_header_values_t> = CResource<aeron_header_values_t>> {
@@ -43194,18 +43169,22 @@ mod aeron_header_values_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronHeaderValues::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronHeaderValues::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage =
+            <<aeron_header_values_t as NativeResource>::Pointer as ResourcePointer<aeron_header_values_t>>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_header_values_t>>::INLINE
+            && std::mem::size_of::<aeron_header_values_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronHeaderValues::default();
+                std::hint::black_box(AeronHeaderValues::default());
             }
         });
     }
@@ -43417,18 +43396,23 @@ mod aeron_heartbeat_timestamp_key_layout_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronHeartbeatTimestampKeyLayout::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronHeartbeatTimestampKeyLayout::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<aeron_heartbeat_timestamp_key_layout_t as NativeResource>::Pointer as ResourcePointer<
+            aeron_heartbeat_timestamp_key_layout_t,
+        >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_heartbeat_timestamp_key_layout_t>>::INLINE
+            && std::mem::size_of::<aeron_heartbeat_timestamp_key_layout_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronHeartbeatTimestampKeyLayout::default();
+                std::hint::black_box(AeronHeartbeatTimestampKeyLayout::default());
             }
         });
     }
@@ -43925,18 +43909,23 @@ mod aeron_image_buffers_ready_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronImageBuffersReady::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronImageBuffersReady::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<aeron_image_buffers_ready_t as NativeResource>::Pointer as ResourcePointer<
+            aeron_image_buffers_ready_t,
+        >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_image_buffers_ready_t>>::INLINE
+            && std::mem::size_of::<aeron_image_buffers_ready_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronImageBuffersReady::default();
+                std::hint::black_box(AeronImageBuffersReady::default());
             }
         });
     }
@@ -44238,9 +44227,9 @@ mod aeron_image_constants_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronImageConstants::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronImageConstants::new_zeroed_on_stack() });
             }
         });
     }
@@ -44456,25 +44445,29 @@ mod aeron_image_message_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronImageMessage::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronImageMessage::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage =
+            <<aeron_image_message_t as NativeResource>::Pointer as ResourcePointer<aeron_image_message_t>>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_image_message_t>>::INLINE
+            && std::mem::size_of::<aeron_image_message_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronImageMessage::default();
+                std::hint::black_box(AeronImageMessage::default());
             }
         });
     }
 }
 unsafe impl NativeResource for aeron_image_t {
     type Policy = LocalResource;
-    type Pointer = ReloadPointer<RetainedResourceValue<Option<ResourceRef<ManagedCResource<aeron_subscription_t>>>>>;
+    type Pointer = ReloadPointer;
 }
 #[derive(Clone)]
 pub struct AeronImage<S: ResourceStorage<aeron_image_t> = LiveCResource<aeron_image_t>> {
@@ -45662,9 +45655,9 @@ mod aeron_int64_counter_map_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronInt64CounterMap::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronInt64CounterMap::new_zeroed_on_stack() });
             }
         });
     }
@@ -45918,9 +45911,9 @@ mod aeron_int64_to_ptr_hash_map_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronInt64ToPtrHashMap::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronInt64ToPtrHashMap::new_zeroed_on_stack() });
             }
         });
     }
@@ -46147,9 +46140,9 @@ mod aeron_int64_to_tagged_ptr_entry_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronInt64ToTaggedPtrEntry::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronInt64ToTaggedPtrEntry::new_zeroed_on_stack() });
             }
         });
     }
@@ -46422,9 +46415,9 @@ mod aeron_int64_to_tagged_ptr_hash_map_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronInt64ToTaggedPtrHashMap::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronInt64ToTaggedPtrHashMap::new_zeroed_on_stack() });
             }
         });
     }
@@ -46635,9 +46628,9 @@ mod aeron_iovec_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronIovec::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronIovec::new_zeroed_on_stack() });
             }
         });
     }
@@ -46901,9 +46894,9 @@ mod aeron_ipc_channel_params_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronIpcChannelParams::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronIpcChannelParams::new_zeroed_on_stack() });
             }
         });
     }
@@ -47171,9 +47164,9 @@ mod aeron_ipc_publication_entry_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronIpcPublicationEntry::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronIpcPublicationEntry::new_zeroed_on_stack() });
             }
         });
     }
@@ -47914,9 +47907,9 @@ mod aeron_linger_resource_entry_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronLingerResourceEntry::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronLingerResourceEntry::new_zeroed_on_stack() });
             }
         });
     }
@@ -48135,18 +48128,23 @@ mod aeron_local_sockaddr_key_layout_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronLocalSockaddrKeyLayout::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronLocalSockaddrKeyLayout::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<aeron_local_sockaddr_key_layout_t as NativeResource>::Pointer as ResourcePointer<
+            aeron_local_sockaddr_key_layout_t,
+        >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_local_sockaddr_key_layout_t>>::INLINE
+            && std::mem::size_of::<aeron_local_sockaddr_key_layout_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronLocalSockaddrKeyLayout::default();
+                std::hint::black_box(AeronLocalSockaddrKeyLayout::default());
             }
         });
     }
@@ -48290,9 +48288,9 @@ mod aeron_log_buffer_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronLogBuffer::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronLogBuffer::new_zeroed_on_stack() });
             }
         });
     }
@@ -48802,18 +48800,23 @@ mod aeron_logbuffer_metadata_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronLogbufferMetadata::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronLogbufferMetadata::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<aeron_logbuffer_metadata_t as NativeResource>::Pointer as ResourcePointer<
+            aeron_logbuffer_metadata_t,
+        >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_logbuffer_metadata_t>>::INLINE
+            && std::mem::size_of::<aeron_logbuffer_metadata_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronLogbufferMetadata::default();
+                std::hint::black_box(AeronLogbufferMetadata::default());
             }
         });
     }
@@ -49019,18 +49022,23 @@ mod aeron_loss_detector_gap_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronLossDetectorGap::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronLossDetectorGap::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<aeron_loss_detector_gap_t as NativeResource>::Pointer as ResourcePointer<
+            aeron_loss_detector_gap_t,
+        >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_loss_detector_gap_t>>::INLINE
+            && std::mem::size_of::<aeron_loss_detector_gap_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronLossDetectorGap::default();
+                std::hint::black_box(AeronLossDetectorGap::default());
             }
         });
     }
@@ -49465,9 +49473,9 @@ mod aeron_loss_detector_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronLossDetector::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronLossDetector::new_zeroed_on_stack() });
             }
         });
     }
@@ -49691,9 +49699,9 @@ mod aeron_loss_generator_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronLossGenerator::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronLossGenerator::new_zeroed_on_stack() });
             }
         });
     }
@@ -49935,18 +49943,23 @@ mod aeron_loss_reporter_entry_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronLossReporterEntry::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronLossReporterEntry::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<aeron_loss_reporter_entry_t as NativeResource>::Pointer as ResourcePointer<
+            aeron_loss_reporter_entry_t,
+        >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_loss_reporter_entry_t>>::INLINE
+            && std::mem::size_of::<aeron_loss_reporter_entry_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronLossReporterEntry::default();
+                std::hint::black_box(AeronLossReporterEntry::default());
             }
         });
     }
@@ -50382,9 +50395,9 @@ mod aeron_loss_reporter_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronLossReporter::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronLossReporter::new_zeroed_on_stack() });
             }
         });
     }
@@ -50604,9 +50617,9 @@ mod aeron_mapped_buffer_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronMappedBuffer::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronMappedBuffer::new_zeroed_on_stack() });
             }
         });
     }
@@ -50938,9 +50951,9 @@ mod aeron_mapped_file_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronMappedFile::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronMappedFile::new_zeroed_on_stack() });
             }
         });
     }
@@ -51256,9 +51269,9 @@ mod aeron_mapped_raw_log_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronMappedRawLog::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronMappedRawLog::new_zeroed_on_stack() });
             }
         });
     }
@@ -51855,9 +51868,9 @@ mod aeron_mpsc_rb_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronMpscRb::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronMpscRb::new_zeroed_on_stack() });
             }
         });
     }
@@ -52089,18 +52102,22 @@ mod aeron_nak_header_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronNakHeader::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronNakHeader::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage =
+            <<aeron_nak_header_t as NativeResource>::Pointer as ResourcePointer<aeron_nak_header_t>>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_nak_header_t>>::INLINE
+            && std::mem::size_of::<aeron_nak_header_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronNakHeader::default();
+                std::hint::black_box(AeronNakHeader::default());
             }
         });
     }
@@ -52298,18 +52315,22 @@ mod aeron_named_interface_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronNamedInterface::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronNamedInterface::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage =
+            <<aeron_named_interface_t as NativeResource>::Pointer as ResourcePointer<aeron_named_interface_t>>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_named_interface_t>>::INLINE
+            && std::mem::size_of::<aeron_named_interface_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronNamedInterface::default();
+                std::hint::black_box(AeronNamedInterface::default());
             }
         });
     }
@@ -52580,9 +52601,9 @@ mod aeron_network_publication_entry_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronNetworkPublicationEntry::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronNetworkPublicationEntry::new_zeroed_on_stack() });
             }
         });
     }
@@ -53796,18 +53817,24 @@ mod aeron_next_available_session_id_response_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronNextAvailableSessionIdResponse::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronNextAvailableSessionIdResponse::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage =
+            <<aeron_next_available_session_id_response_t as NativeResource>::Pointer as ResourcePointer<
+                aeron_next_available_session_id_response_t,
+            >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_next_available_session_id_response_t>>::INLINE
+            && std::mem::size_of::<aeron_next_available_session_id_response_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronNextAvailableSessionIdResponse::default();
+                std::hint::black_box(AeronNextAvailableSessionIdResponse::default());
             }
         });
     }
@@ -54038,9 +54065,9 @@ mod aeron_on_available_counter_pair_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronAvailableCounterPair::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronAvailableCounterPair::new_zeroed_on_stack() });
             }
         });
     }
@@ -54269,9 +54296,9 @@ mod aeron_on_close_client_pair_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronCloseClientPair::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronCloseClientPair::new_zeroed_on_stack() });
             }
         });
     }
@@ -54505,9 +54532,9 @@ mod aeron_on_unavailable_counter_pair_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronUnavailableCounterPair::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronUnavailableCounterPair::new_zeroed_on_stack() });
             }
         });
     }
@@ -54707,18 +54734,23 @@ mod aeron_operation_succeeded_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronOperationSucceeded::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronOperationSucceeded::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<aeron_operation_succeeded_t as NativeResource>::Pointer as ResourcePointer<
+            aeron_operation_succeeded_t,
+        >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_operation_succeeded_t>>::INLINE
+            && std::mem::size_of::<aeron_operation_succeeded_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronOperationSucceeded::default();
+                std::hint::black_box(AeronOperationSucceeded::default());
             }
         });
     }
@@ -54915,18 +54947,22 @@ mod aeron_option_header_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronOptionHeader::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronOptionHeader::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage =
+            <<aeron_option_header_t as NativeResource>::Pointer as ResourcePointer<aeron_option_header_t>>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_option_header_t>>::INLINE
+            && std::mem::size_of::<aeron_option_header_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronOptionHeader::default();
+                std::hint::black_box(AeronOptionHeader::default());
             }
         });
     }
@@ -55132,18 +55168,22 @@ mod aeron_parsed_address_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronParsedAddress::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronParsedAddress::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage =
+            <<aeron_parsed_address_t as NativeResource>::Pointer as ResourcePointer<aeron_parsed_address_t>>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_parsed_address_t>>::INLINE
+            && std::mem::size_of::<aeron_parsed_address_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronParsedAddress::default();
+                std::hint::black_box(AeronParsedAddress::default());
             }
         });
     }
@@ -55358,18 +55398,22 @@ mod aeron_parsed_interface_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronParsedInterface::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronParsedInterface::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage =
+            <<aeron_parsed_interface_t as NativeResource>::Pointer as ResourcePointer<aeron_parsed_interface_t>>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_parsed_interface_t>>::INLINE
+            && std::mem::size_of::<aeron_parsed_interface_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronParsedInterface::default();
+                std::hint::black_box(AeronParsedInterface::default());
             }
         });
     }
@@ -55578,18 +55622,22 @@ mod aeron_per_thread_error_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronPerThreadError::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronPerThreadError::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage =
+            <<aeron_per_thread_error_t as NativeResource>::Pointer as ResourcePointer<aeron_per_thread_error_t>>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_per_thread_error_t>>::INLINE
+            && std::mem::size_of::<aeron_per_thread_error_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronPerThreadError::default();
+                std::hint::black_box(AeronPerThreadError::default());
             }
         });
     }
@@ -55826,9 +55874,9 @@ mod aeron_port_manager_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronPortManager::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronPortManager::new_zeroed_on_stack() });
             }
         });
     }
@@ -56032,9 +56080,9 @@ mod aeron_position_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronPosition::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronPosition::new_zeroed_on_stack() });
             }
         });
     }
@@ -56289,18 +56337,23 @@ mod aeron_publication_buffers_ready_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronPublicationBuffersReady::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronPublicationBuffersReady::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<aeron_publication_buffers_ready_t as NativeResource>::Pointer as ResourcePointer<
+            aeron_publication_buffers_ready_t,
+        >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_publication_buffers_ready_t>>::INLINE
+            && std::mem::size_of::<aeron_publication_buffers_ready_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronPublicationBuffersReady::default();
+                std::hint::black_box(AeronPublicationBuffersReady::default());
             }
         });
     }
@@ -56518,18 +56571,23 @@ mod aeron_publication_command_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronPublicationCommand::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronPublicationCommand::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<aeron_publication_command_t as NativeResource>::Pointer as ResourcePointer<
+            aeron_publication_command_t,
+        >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_publication_command_t>>::INLINE
+            && std::mem::size_of::<aeron_publication_command_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronPublicationCommand::default();
+                std::hint::black_box(AeronPublicationCommand::default());
             }
         });
     }
@@ -56849,18 +56907,23 @@ mod aeron_publication_constants_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronPublicationConstants::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronPublicationConstants::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<aeron_publication_constants_t as NativeResource>::Pointer as ResourcePointer<
+            aeron_publication_constants_t,
+        >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_publication_constants_t>>::INLINE
+            && std::mem::size_of::<aeron_publication_constants_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronPublicationConstants::default();
+                std::hint::black_box(AeronPublicationConstants::default());
             }
         });
     }
@@ -57140,18 +57203,23 @@ mod aeron_publication_error_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronPublicationError::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronPublicationError::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<aeron_publication_error_t as NativeResource>::Pointer as ResourcePointer<
+            aeron_publication_error_t,
+        >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_publication_error_t>>::INLINE
+            && std::mem::size_of::<aeron_publication_error_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronPublicationError::default();
+                std::hint::black_box(AeronPublicationError::default());
             }
         });
     }
@@ -57698,9 +57766,9 @@ mod aeron_publication_image_connection_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronPublicationImageConnection::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronPublicationImageConnection::new_zeroed_on_stack() });
             }
         });
     }
@@ -57968,9 +58036,9 @@ mod aeron_publication_image_entry_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronPublicationImageEntry::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronPublicationImageEntry::new_zeroed_on_stack() });
             }
         });
     }
@@ -59184,9 +59252,9 @@ mod aeron_publication_link_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronPublicationLink::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronPublicationLink::new_zeroed_on_stack() });
             }
         });
     }
@@ -60093,18 +60161,22 @@ mod aeron_rb_descriptor_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronRbDescriptor::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronRbDescriptor::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage =
+            <<aeron_rb_descriptor_t as NativeResource>::Pointer as ResourcePointer<aeron_rb_descriptor_t>>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_rb_descriptor_t>>::INLINE
+            && std::mem::size_of::<aeron_rb_descriptor_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronRbDescriptor::default();
+                std::hint::black_box(AeronRbDescriptor::default());
             }
         });
     }
@@ -60313,18 +60385,23 @@ mod aeron_rb_record_descriptor_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronRbRecordDescriptor::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronRbRecordDescriptor::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<aeron_rb_record_descriptor_t as NativeResource>::Pointer as ResourcePointer<
+            aeron_rb_record_descriptor_t,
+        >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_rb_record_descriptor_t>>::INLINE
+            && std::mem::size_of::<aeron_rb_record_descriptor_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronRbRecordDescriptor::default();
+                std::hint::black_box(AeronRbRecordDescriptor::default());
             }
         });
     }
@@ -60566,9 +60643,9 @@ mod aeron_receive_channel_endpoint_entry_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronReceiveChannelEndpointEntry::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronReceiveChannelEndpointEntry::new_zeroed_on_stack() });
             }
         });
     }
@@ -62098,9 +62175,9 @@ mod aeron_receive_destination_entry_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronReceiveDestinationEntry::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronReceiveDestinationEntry::new_zeroed_on_stack() });
             }
         });
     }
@@ -62608,18 +62685,23 @@ mod aeron_reject_image_command_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronRejectImageCommand::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronRejectImageCommand::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<aeron_reject_image_command_t as NativeResource>::Pointer as ResourcePointer<
+            aeron_reject_image_command_t,
+        >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_reject_image_command_t>>::INLINE
+            && std::mem::size_of::<aeron_reject_image_command_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronRejectImageCommand::default();
+                std::hint::black_box(AeronRejectImageCommand::default());
             }
         });
     }
@@ -62831,18 +62913,23 @@ mod aeron_remove_counter_command_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronRemoveCounterCommand::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronRemoveCounterCommand::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<aeron_remove_counter_command_t as NativeResource>::Pointer as ResourcePointer<
+            aeron_remove_counter_command_t,
+        >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_remove_counter_command_t>>::INLINE
+            && std::mem::size_of::<aeron_remove_counter_command_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronRemoveCounterCommand::default();
+                std::hint::black_box(AeronRemoveCounterCommand::default());
             }
         });
     }
@@ -63065,18 +63152,23 @@ mod aeron_remove_publication_command_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronRemovePublicationCommand::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronRemovePublicationCommand::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<aeron_remove_publication_command_t as NativeResource>::Pointer as ResourcePointer<
+            aeron_remove_publication_command_t,
+        >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_remove_publication_command_t>>::INLINE
+            && std::mem::size_of::<aeron_remove_publication_command_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronRemovePublicationCommand::default();
+                std::hint::black_box(AeronRemovePublicationCommand::default());
             }
         });
     }
@@ -63292,18 +63384,23 @@ mod aeron_remove_subscription_command_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronRemoveSubscriptionCommand::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronRemoveSubscriptionCommand::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<aeron_remove_subscription_command_t as NativeResource>::Pointer as ResourcePointer<
+            aeron_remove_subscription_command_t,
+        >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_remove_subscription_command_t>>::INLINE
+            && std::mem::size_of::<aeron_remove_subscription_command_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronRemoveSubscriptionCommand::default();
+                std::hint::black_box(AeronRemoveSubscriptionCommand::default());
             }
         });
     }
@@ -63537,18 +63634,23 @@ mod aeron_resolution_header_ipv4_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronResolutionHeaderIpv4::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronResolutionHeaderIpv4::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<aeron_resolution_header_ipv4_t as NativeResource>::Pointer as ResourcePointer<
+            aeron_resolution_header_ipv4_t,
+        >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_resolution_header_ipv4_t>>::INLINE
+            && std::mem::size_of::<aeron_resolution_header_ipv4_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronResolutionHeaderIpv4::default();
+                std::hint::black_box(AeronResolutionHeaderIpv4::default());
             }
         });
     }
@@ -63782,18 +63884,23 @@ mod aeron_resolution_header_ipv6_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronResolutionHeaderIpv6::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronResolutionHeaderIpv6::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<aeron_resolution_header_ipv6_t as NativeResource>::Pointer as ResourcePointer<
+            aeron_resolution_header_ipv6_t,
+        >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_resolution_header_ipv6_t>>::INLINE
+            && std::mem::size_of::<aeron_resolution_header_ipv6_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronResolutionHeaderIpv6::default();
+                std::hint::black_box(AeronResolutionHeaderIpv6::default());
             }
         });
     }
@@ -64004,18 +64111,23 @@ mod aeron_resolution_header_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronResolutionHeader::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronResolutionHeader::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<aeron_resolution_header_t as NativeResource>::Pointer as ResourcePointer<
+            aeron_resolution_header_t,
+        >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_resolution_header_t>>::INLINE
+            && std::mem::size_of::<aeron_resolution_header_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronResolutionHeader::default();
+                std::hint::black_box(AeronResolutionHeader::default());
             }
         });
     }
@@ -64243,18 +64355,23 @@ mod aeron_response_setup_header_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronResponseSetupHeader::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronResponseSetupHeader::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<aeron_response_setup_header_t as NativeResource>::Pointer as ResourcePointer<
+            aeron_response_setup_header_t,
+        >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_response_setup_header_t>>::INLINE
+            && std::mem::size_of::<aeron_response_setup_header_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronResponseSetupHeader::default();
+                std::hint::black_box(AeronResponseSetupHeader::default());
             }
         });
     }
@@ -64479,18 +64596,23 @@ mod aeron_retransmit_action_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronRetransmitAction::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronRetransmitAction::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<aeron_retransmit_action_t as NativeResource>::Pointer as ResourcePointer<
+            aeron_retransmit_action_t,
+        >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_retransmit_action_t>>::INLINE
+            && std::mem::size_of::<aeron_retransmit_action_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronRetransmitAction::default();
+                std::hint::black_box(AeronRetransmitAction::default());
             }
         });
     }
@@ -64975,9 +65097,9 @@ mod aeron_retransmit_handler_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronRetransmitHandler::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronRetransmitHandler::new_zeroed_on_stack() });
             }
         });
     }
@@ -65209,18 +65331,22 @@ mod aeron_rttm_header_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronRttmHeader::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronRttmHeader::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage =
+            <<aeron_rttm_header_t as NativeResource>::Pointer as ResourcePointer<aeron_rttm_header_t>>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_rttm_header_t>>::INLINE
+            && std::mem::size_of::<aeron_rttm_header_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronRttmHeader::default();
+                std::hint::black_box(AeronRttmHeader::default());
             }
         });
     }
@@ -65453,9 +65579,9 @@ mod aeron_send_channel_endpoint_entry_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronSendChannelEndpointEntry::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronSendChannelEndpointEntry::new_zeroed_on_stack() });
             }
         });
     }
@@ -66292,18 +66418,22 @@ mod aeron_setup_header_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronSetupHeader::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronSetupHeader::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage =
+            <<aeron_setup_header_t as NativeResource>::Pointer as ResourcePointer<aeron_setup_header_t>>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_setup_header_t>>::INLINE
+            && std::mem::size_of::<aeron_setup_header_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronSetupHeader::default();
+                std::hint::black_box(AeronSetupHeader::default());
             }
         });
     }
@@ -66598,9 +66728,9 @@ mod aeron_spsc_concurrent_array_queue_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronSpscConcurrentArrayQueue::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronSpscConcurrentArrayQueue::new_zeroed_on_stack() });
             }
         });
     }
@@ -67167,9 +67297,9 @@ mod aeron_spsc_rb_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronSpscRb::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronSpscRb::new_zeroed_on_stack() });
             }
         });
     }
@@ -67389,18 +67519,23 @@ mod aeron_static_counter_command_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronStaticCounterCommand::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronStaticCounterCommand::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<aeron_static_counter_command_t as NativeResource>::Pointer as ResourcePointer<
+            aeron_static_counter_command_t,
+        >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_static_counter_command_t>>::INLINE
+            && std::mem::size_of::<aeron_static_counter_command_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronStaticCounterCommand::default();
+                std::hint::black_box(AeronStaticCounterCommand::default());
             }
         });
     }
@@ -67609,18 +67744,23 @@ mod aeron_static_counter_response_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronStaticCounterResponse::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronStaticCounterResponse::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<aeron_static_counter_response_t as NativeResource>::Pointer as ResourcePointer<
+            aeron_static_counter_response_t,
+        >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_static_counter_response_t>>::INLINE
+            && std::mem::size_of::<aeron_static_counter_response_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronStaticCounterResponse::default();
+                std::hint::black_box(AeronStaticCounterResponse::default());
             }
         });
     }
@@ -67897,18 +68037,23 @@ mod aeron_status_message_header_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronStatusMessageHeader::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronStatusMessageHeader::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<aeron_status_message_header_t as NativeResource>::Pointer as ResourcePointer<
+            aeron_status_message_header_t,
+        >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_status_message_header_t>>::INLINE
+            && std::mem::size_of::<aeron_status_message_header_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronStatusMessageHeader::default();
+                std::hint::black_box(AeronStatusMessageHeader::default());
             }
         });
     }
@@ -68120,18 +68265,23 @@ mod aeron_status_message_optional_header_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronStatusMessageOptionalHeader::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronStatusMessageOptionalHeader::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<aeron_status_message_optional_header_t as NativeResource>::Pointer as ResourcePointer<
+            aeron_status_message_optional_header_t,
+        >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_status_message_optional_header_t>>::INLINE
+            && std::mem::size_of::<aeron_status_message_optional_header_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronStatusMessageOptionalHeader::default();
+                std::hint::black_box(AeronStatusMessageOptionalHeader::default());
             }
         });
     }
@@ -68366,18 +68516,23 @@ mod aeron_str_to_ptr_hash_map_key_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronStrToPtrHashMapKey::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronStrToPtrHashMapKey::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<aeron_str_to_ptr_hash_map_key_t as NativeResource>::Pointer as ResourcePointer<
+            aeron_str_to_ptr_hash_map_key_t,
+        >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_str_to_ptr_hash_map_key_t>>::INLINE
+            && std::mem::size_of::<aeron_str_to_ptr_hash_map_key_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronStrToPtrHashMapKey::default();
+                std::hint::black_box(AeronStrToPtrHashMapKey::default());
             }
         });
     }
@@ -68645,9 +68800,9 @@ mod aeron_str_to_ptr_hash_map_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronStrToPtrHashMap::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronStrToPtrHashMap::new_zeroed_on_stack() });
             }
         });
     }
@@ -68899,18 +69054,24 @@ mod aeron_stream_position_counter_key_layout_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronStreamPositionCounterKeyLayout::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronStreamPositionCounterKeyLayout::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage =
+            <<aeron_stream_position_counter_key_layout_t as NativeResource>::Pointer as ResourcePointer<
+                aeron_stream_position_counter_key_layout_t,
+            >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_stream_position_counter_key_layout_t>>::INLINE
+            && std::mem::size_of::<aeron_stream_position_counter_key_layout_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronStreamPositionCounterKeyLayout::default();
+                std::hint::black_box(AeronStreamPositionCounterKeyLayout::default());
             }
         });
     }
@@ -69146,9 +69307,9 @@ mod aeron_subscribable_list_entry_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronSubscribableListEntry::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronSubscribableListEntry::new_zeroed_on_stack() });
             }
         });
     }
@@ -69527,9 +69688,9 @@ mod aeron_subscribable_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronSubscribable::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronSubscribable::new_zeroed_on_stack() });
             }
         });
     }
@@ -69757,18 +69918,23 @@ mod aeron_subscription_command_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronSubscriptionCommand::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronSubscriptionCommand::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<aeron_subscription_command_t as NativeResource>::Pointer as ResourcePointer<
+            aeron_subscription_command_t,
+        >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_subscription_command_t>>::INLINE
+            && std::mem::size_of::<aeron_subscription_command_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronSubscriptionCommand::default();
+                std::hint::black_box(AeronSubscriptionCommand::default());
             }
         });
     }
@@ -70030,9 +70196,9 @@ mod aeron_subscription_constants_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronSubscriptionConstants::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronSubscriptionConstants::new_zeroed_on_stack() });
             }
         });
     }
@@ -70419,9 +70585,9 @@ mod aeron_subscription_link_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronSubscriptionLink::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronSubscriptionLink::new_zeroed_on_stack() });
             }
         });
     }
@@ -70628,18 +70794,23 @@ mod aeron_subscription_ready_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronSubscriptionReady::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronSubscriptionReady::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<aeron_subscription_ready_t as NativeResource>::Pointer as ResourcePointer<
+            aeron_subscription_ready_t,
+        >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_subscription_ready_t>>::INLINE
+            && std::mem::size_of::<aeron_subscription_ready_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronSubscriptionReady::default();
+                std::hint::black_box(AeronSubscriptionReady::default());
             }
         });
     }
@@ -71797,18 +71968,22 @@ mod aeron_system_counter_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronSystemCounter::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronSystemCounter::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage =
+            <<aeron_system_counter_t as NativeResource>::Pointer as ResourcePointer<aeron_system_counter_t>>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_system_counter_t>>::INLINE
+            && std::mem::size_of::<aeron_system_counter_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronSystemCounter::default();
+                std::hint::black_box(AeronSystemCounter::default());
             }
         });
     }
@@ -72052,9 +72227,9 @@ mod aeron_system_counters_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronSystemCounters::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronSystemCounters::new_zeroed_on_stack() });
             }
         });
     }
@@ -75365,195 +75540,6 @@ impl<S: ResourceStorage<aeron_t>> Aeron<S> {
             }
         }
     }
-    #[inline]
-    #[doc = "Add a handler to be called when a new counter becomes available."]
-    #[doc = ""]
-    #[doc = " NOTE: This function blocks until the handler is added by the client conductor thread."]
-    #[doc = ""]
-    #[doc = "# Parameters\n \n - `pair` holding the handler to call and a clientd to pass when called."]
-    #[doc = " \n# Return\n 0 for success and -1 for error"]
-    pub fn add_available_counter_handler(&self, pair: &AeronAvailableCounterPair) -> Result<i32, AeronCError> {
-        unsafe {
-            #[cfg(feature = "log-c-bindings")]
-            log::info!(
-                "{}({})",
-                stringify!(aeron_add_available_counter_handler),
-                [
-                    concat!("client", ": ", stringify!(*mut aeron_t)).to_string(),
-                    concat!("pair", ": ", stringify!(*mut aeron_on_available_counter_pair_t)).to_string()
-                ]
-                .join(", ")
-            );
-            let result = aeron_add_available_counter_handler(self.get_inner(), pair.get_inner());
-            if result >= 0 {
-                if let Some(__inner) = self.inner.as_owned() {
-                    __inner.add_handle_dependency(pair);
-                }
-            }
-            #[cfg(feature = "log-c-bindings")]
-            log::info!("  -> {:?}", result);
-            if result < 0 {
-                return Err(AeronCError::from_code(result));
-            } else {
-                return Ok(result);
-            }
-        }
-    }
-    #[inline]
-    #[doc = "Remove a previously added handler to be called when a new counter becomes available."]
-    #[doc = ""]
-    #[doc = " NOTE: This function blocks until the handler is removed by the client conductor thread."]
-    #[doc = ""]
-    #[doc = "# Parameters\n \n - `pair` holding the handler to call and a clientd to pass when called."]
-    #[doc = " \n# Return\n 0 for success and -1 for error"]
-    pub fn remove_available_counter_handler(&self, pair: &AeronAvailableCounterPair) -> Result<i32, AeronCError> {
-        unsafe {
-            #[cfg(feature = "log-c-bindings")]
-            log::info!(
-                "{}({})",
-                stringify!(aeron_remove_available_counter_handler),
-                [
-                    concat!("client", ": ", stringify!(*mut aeron_t)).to_string(),
-                    concat!("pair", ": ", stringify!(*mut aeron_on_available_counter_pair_t)).to_string()
-                ]
-                .join(", ")
-            );
-            let result = aeron_remove_available_counter_handler(self.get_inner(), pair.get_inner());
-            #[cfg(feature = "log-c-bindings")]
-            log::info!("  -> {:?}", result);
-            if result < 0 {
-                return Err(AeronCError::from_code(result));
-            } else {
-                return Ok(result);
-            }
-        }
-    }
-    #[inline]
-    #[doc = "Add a handler to be called when a new counter becomes unavailable or goes away."]
-    #[doc = ""]
-    #[doc = " NOTE: This function blocks until the handler is added by the client conductor thread."]
-    #[doc = ""]
-    #[doc = "# Parameters\n \n - `pair` holding the handler to call and a clientd to pass when called."]
-    #[doc = " \n# Return\n 0 for success and -1 for error"]
-    pub fn add_unavailable_counter_handler(&self, pair: &AeronUnavailableCounterPair) -> Result<i32, AeronCError> {
-        unsafe {
-            #[cfg(feature = "log-c-bindings")]
-            log::info!(
-                "{}({})",
-                stringify!(aeron_add_unavailable_counter_handler),
-                [
-                    concat!("client", ": ", stringify!(*mut aeron_t)).to_string(),
-                    concat!("pair", ": ", stringify!(*mut aeron_on_unavailable_counter_pair_t)).to_string()
-                ]
-                .join(", ")
-            );
-            let result = aeron_add_unavailable_counter_handler(self.get_inner(), pair.get_inner());
-            if result >= 0 {
-                if let Some(__inner) = self.inner.as_owned() {
-                    __inner.add_handle_dependency(pair);
-                }
-            }
-            #[cfg(feature = "log-c-bindings")]
-            log::info!("  -> {:?}", result);
-            if result < 0 {
-                return Err(AeronCError::from_code(result));
-            } else {
-                return Ok(result);
-            }
-        }
-    }
-    #[inline]
-    #[doc = "Remove a previously added handler to be called when a new counter becomes unavailable or goes away."]
-    #[doc = ""]
-    #[doc = " NOTE: This function blocks until the handler is removed by the client conductor thread."]
-    #[doc = ""]
-    #[doc = "# Parameters\n \n - `pair` holding the handler to call and a clientd to pass when called."]
-    #[doc = " \n# Return\n 0 for success and -1 for error"]
-    pub fn remove_unavailable_counter_handler(&self, pair: &AeronUnavailableCounterPair) -> Result<i32, AeronCError> {
-        unsafe {
-            #[cfg(feature = "log-c-bindings")]
-            log::info!(
-                "{}({})",
-                stringify!(aeron_remove_unavailable_counter_handler),
-                [
-                    concat!("client", ": ", stringify!(*mut aeron_t)).to_string(),
-                    concat!("pair", ": ", stringify!(*mut aeron_on_unavailable_counter_pair_t)).to_string()
-                ]
-                .join(", ")
-            );
-            let result = aeron_remove_unavailable_counter_handler(self.get_inner(), pair.get_inner());
-            #[cfg(feature = "log-c-bindings")]
-            log::info!("  -> {:?}", result);
-            if result < 0 {
-                return Err(AeronCError::from_code(result));
-            } else {
-                return Ok(result);
-            }
-        }
-    }
-    #[inline]
-    #[doc = "Add a handler to be called when client is closed."]
-    #[doc = ""]
-    #[doc = " NOTE: This function blocks until the handler is added by the client conductor thread."]
-    #[doc = ""]
-    #[doc = "# Parameters\n \n - `pair` holding the handler to call and a clientd to pass when called."]
-    #[doc = " \n# Return\n 0 for success and -1 for error"]
-    pub fn add_close_handler(&self, pair: &AeronCloseClientPair) -> Result<i32, AeronCError> {
-        unsafe {
-            #[cfg(feature = "log-c-bindings")]
-            log::info!(
-                "{}({})",
-                stringify!(aeron_add_close_handler),
-                [
-                    concat!("client", ": ", stringify!(*mut aeron_t)).to_string(),
-                    concat!("pair", ": ", stringify!(*mut aeron_on_close_client_pair_t)).to_string()
-                ]
-                .join(", ")
-            );
-            let result = aeron_add_close_handler(self.get_inner(), pair.get_inner());
-            if result >= 0 {
-                if let Some(__inner) = self.inner.as_owned() {
-                    __inner.add_handle_dependency(pair);
-                }
-            }
-            #[cfg(feature = "log-c-bindings")]
-            log::info!("  -> {:?}", result);
-            if result < 0 {
-                return Err(AeronCError::from_code(result));
-            } else {
-                return Ok(result);
-            }
-        }
-    }
-    #[inline]
-    #[doc = "Remove a previously added handler to be called when client is closed."]
-    #[doc = ""]
-    #[doc = " NOTE: This function blocks until the handler is removed by the client conductor thread."]
-    #[doc = ""]
-    #[doc = "# Parameters\n \n - `pair` holding the handler to call and a clientd to pass when called."]
-    #[doc = " \n# Return\n 0 for success and -1 for error"]
-    pub fn remove_close_handler(&self, pair: &AeronCloseClientPair) -> Result<i32, AeronCError> {
-        unsafe {
-            #[cfg(feature = "log-c-bindings")]
-            log::info!(
-                "{}({})",
-                stringify!(aeron_remove_close_handler),
-                [
-                    concat!("client", ": ", stringify!(*mut aeron_t)).to_string(),
-                    concat!("pair", ": ", stringify!(*mut aeron_on_close_client_pair_t)).to_string()
-                ]
-                .join(", ")
-            );
-            let result = aeron_remove_close_handler(self.get_inner(), pair.get_inner());
-            #[cfg(feature = "log-c-bindings")]
-            log::info!("  -> {:?}", result);
-            if result < 0 {
-                return Err(AeronCError::from_code(result));
-            } else {
-                return Ok(result);
-            }
-        }
-    }
     #[doc = r" Borrow this handle without cloning its owner."]
     #[inline(always)]
     pub fn as_ref(&self) -> Ref<'_, Self> {
@@ -75867,18 +75853,23 @@ mod aeron_terminate_driver_command_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronTerminateDriverCommand::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronTerminateDriverCommand::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<aeron_terminate_driver_command_t as NativeResource>::Pointer as ResourcePointer<
+            aeron_terminate_driver_command_t,
+        >>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_terminate_driver_command_t>>::INLINE
+            && std::mem::size_of::<aeron_terminate_driver_command_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronTerminateDriverCommand::default();
+                std::hint::black_box(AeronTerminateDriverCommand::default());
             }
         });
     }
@@ -76138,9 +76129,9 @@ mod aeron_tetherable_position_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronTetherablePosition::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronTetherablePosition::new_zeroed_on_stack() });
             }
         });
     }
@@ -76376,9 +76367,9 @@ mod aeron_udp_channel_async_parse_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronUdpChannelAsyncParse::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronUdpChannelAsyncParse::new_zeroed_on_stack() });
             }
         });
     }
@@ -76907,9 +76898,9 @@ mod aeron_udp_channel_data_paths_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronUdpChannelDataPaths::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronUdpChannelDataPaths::new_zeroed_on_stack() });
             }
         });
     }
@@ -77201,9 +77192,9 @@ mod aeron_udp_channel_incoming_interceptor_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronUdpChannelIncomingInterceptor::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronUdpChannelIncomingInterceptor::new_zeroed_on_stack() });
             }
         });
     }
@@ -77562,9 +77553,9 @@ mod aeron_udp_channel_interceptor_bindings_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronUdpChannelInterceptorBindings::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronUdpChannelInterceptorBindings::new_zeroed_on_stack() });
             }
         });
     }
@@ -77856,9 +77847,9 @@ mod aeron_udp_channel_outgoing_interceptor_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronUdpChannelOutgoingInterceptor::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronUdpChannelOutgoingInterceptor::new_zeroed_on_stack() });
             }
         });
     }
@@ -78186,9 +78177,9 @@ mod aeron_udp_channel_params_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronUdpChannelParams::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronUdpChannelParams::new_zeroed_on_stack() });
             }
         });
     }
@@ -78860,9 +78851,9 @@ mod aeron_udp_destination_entry_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronUdpDestinationEntry::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronUdpDestinationEntry::new_zeroed_on_stack() });
             }
         });
     }
@@ -79553,18 +79544,22 @@ mod aeron_uri_param_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronUriParam::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronUriParam::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage =
+            <<aeron_uri_param_t as NativeResource>::Pointer as ResourcePointer<aeron_uri_param_t>>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<aeron_uri_param_t>>::INLINE
+            && std::mem::size_of::<aeron_uri_param_t>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = AeronUriParam::default();
+                std::hint::black_box(AeronUriParam::default());
             }
         });
     }
@@ -80006,16 +80001,12 @@ mod aeron_uri_params_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronUriParams::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronUriParams::new_zeroed_on_stack() });
             }
         });
     }
-}
-unsafe impl NativeResource for aeron_uri_string_builder_t {
-    type Policy = LocalResource;
-    type Pointer = ReloadPointer<InlineResourceValue<Self>>;
 }
 #[derive(Clone)]
 pub struct AeronUriStringBuilder<S: ResourceStorage<aeron_uri_string_builder_t> = CResource<aeron_uri_string_builder_t>>
@@ -80409,9 +80400,9 @@ mod aeron_uri_string_builder_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronUriStringBuilder::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronUriStringBuilder::new_zeroed_on_stack() });
             }
         });
     }
@@ -80731,10 +80722,6 @@ impl<S: ResourceStorage<aeron_uri_string_builder_t>> AeronUriStringBuilder<S> {
         self.put(key, value.as_c_str())?;
         Ok(self)
     }
-}
-unsafe impl NativeResource for aeron_uri_t {
-    type Policy = LocalResource;
-    type Pointer = ReloadPointer<InlineResourceValue<Self>>;
 }
 #[derive(Clone)]
 pub struct AeronUri<S: ResourceStorage<aeron_uri_t> = CResource<aeron_uri_t>> {
@@ -81214,9 +81201,9 @@ mod aeron_uri_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronUri::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronUri::new_zeroed_on_stack() });
             }
         });
     }
@@ -81607,9 +81594,9 @@ mod aeron_wildcard_port_manager_t_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { AeronWildcardPortManager::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { AeronWildcardPortManager::new_zeroed_on_stack() });
             }
         });
     }
@@ -82061,9 +82048,9 @@ mod in6_addr_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { In6Addr::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { In6Addr::new_zeroed_on_stack() });
             }
         });
     }
@@ -82277,18 +82264,20 @@ mod in_addr_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { InAddr::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { InAddr::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<in_addr as NativeResource>::Pointer as ResourcePointer<in_addr>>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<in_addr>>::INLINE && std::mem::size_of::<in_addr>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = InAddr::default();
+                std::hint::black_box(InAddr::default());
             }
         });
     }
@@ -82487,9 +82476,9 @@ mod iovec_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { Iovec::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { Iovec::new_zeroed_on_stack() });
             }
         });
     }
@@ -82691,9 +82680,9 @@ mod mmsghdr_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { Mmsghdr::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { Mmsghdr::new_zeroed_on_stack() });
             }
         });
     }
@@ -82947,9 +82936,9 @@ mod msghdr_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { Msghdr::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { Msghdr::new_zeroed_on_stack() });
             }
         });
     }
@@ -83174,18 +83163,20 @@ mod pollfd_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { Pollfd::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { Pollfd::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<pollfd as NativeResource>::Pointer as ResourcePointer<pollfd>>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<pollfd>>::INLINE && std::mem::size_of::<pollfd>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = Pollfd::default();
+                std::hint::black_box(Pollfd::default());
             }
         });
     }
@@ -83381,18 +83372,20 @@ mod sockaddr_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { Sockaddr::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { Sockaddr::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<sockaddr as NativeResource>::Pointer as ResourcePointer<sockaddr>>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<sockaddr>>::INLINE && std::mem::size_of::<sockaddr>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = Sockaddr::default();
+                std::hint::black_box(Sockaddr::default());
             }
         });
     }
@@ -83660,9 +83653,9 @@ mod sockaddr_storage_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { SockaddrStorage::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { SockaddrStorage::new_zeroed_on_stack() });
             }
         });
     }
@@ -83870,18 +83863,20 @@ mod timespec_allocation_tests {
     #[test]
     #[file_serial(global)]
     fn test_new_on_stack() {
-        crate::test_alloc::assert_no_allocation(|| {
+        crate::test_alloc::assert_no_heap_allocation(|| {
             for _ in 0..100 {
-                let _ = unsafe { Timespec::new_zeroed_on_stack() };
+                std::hint::black_box(unsafe { Timespec::new_zeroed_on_stack() });
             }
         });
     }
     #[test]
     #[file_serial(global)]
     fn test_default() {
-        crate::test_alloc::assert_no_allocation(|| {
+        type ValueStorage = <<timespec as NativeResource>::Pointer as ResourcePointer<timespec>>::Value;
+        let boxed = !<ValueStorage as ResourceValueStorage<timespec>>::INLINE && std::mem::size_of::<timespec>() > 0;
+        crate::test_alloc::assert_heap_allocations(100 * (1 + usize::from(boxed)), || {
             for _ in 0..100 {
-                let _ = Timespec::default();
+                std::hint::black_box(Timespec::default());
             }
         });
     }
@@ -102571,3 +102566,4 @@ unsafe extern "C" fn aeron_term_gap_scanner_on_gap_detected_func_t_callback_for_
         closure(term_id.into(), term_offset.into(), length.into())
     })
 }
+
