@@ -1,6 +1,7 @@
 use crate::get_possible_wrappers;
 #[allow(unused_imports)]
 use crate::snake_to_pascal_case;
+use crate::string_views::StringOutput;
 use crate::thread_safety::{
     handle_has_stable_pointer, handle_is_archive_context, handle_is_consumed_by_poll, handle_is_send_only,
     handle_is_shared, handle_is_single_owner, owner_is_shared,
@@ -1210,6 +1211,19 @@ impl CWrapper {
                     let owned_converter = ReturnType::new(method.return_type.clone(), wrappers.clone())
                         .with_owned_strings().handle_c_to_rs_return(quote! { result }, true, false);
                     let owned_self = if uses_self { quote! { &self, } } else { quote! {} };
+                    let into_name = format_ident!("{}_into", fn_name);
+                    additional_methods.push(quote! {
+                        /// Copy native text into `destination`, reusing its allocation.
+                        /// The String grows if needed. Null or invalid UTF-8 text becomes empty.
+                        #[inline]
+                        pub #owned_unsafety fn #into_name(#owned_self #(#fn_arguments,)* destination: &mut String) {
+                            #(#preludes)*
+                            // SAFETY: the owned getter has the same native call and copies its
+                            // text before returning. No native call overlaps the copy.
+                            let result = unsafe { #ffi_call(#(#arg_names),*) };
+                            unsafe { copy_native_text(result, destination) };
+                        }
+                    });
                     additional_methods.push(quote! {
                         /// Copy the native text into an owned string. This allocates for nonempty text.
                         #[inline]
@@ -1711,6 +1725,59 @@ impl CWrapper {
             let into_method = format_ident!("{}_into", fn_name);
             if method.arguments[1].is_mut_c_string() && method.arguments[2].is_usize() {
                 let string_method = format_ident!("{}_as_string", fn_name);
+                let write_string = if crate::string_views::output(method) == StringOutput::NulTerminated {
+                    let native_fn = format_ident!("{}", method.fn_name);
+                    quote! {
+                        let capacity = dst_truncate_to_capacity.capacity();
+                        // SAFETY: the String stays empty until native output passes UTF-8 validation.
+                        let vec = unsafe { dst_truncate_to_capacity.as_mut_vec() };
+                        vec.clear();
+                        let buffer = vec.as_mut_ptr().cast::<std::os::raw::c_char>();
+                        if capacity > 0 {
+                            // SAFETY: one byte is writable. A successful call can leave no output.
+                            unsafe { buffer.write(0) };
+                        }
+                        // SAFETY: the buffer has capacity writable bytes. Successful formatting
+                        // initializes a prefix through NUL. Endpoint lookup can leave it empty.
+                        let code = unsafe { #native_fn(self.get_inner(), buffer, capacity) };
+                        #[cfg(feature = "log-c-bindings")]
+                        log::info!("{}({:p}, {capacity}) -> {code}", stringify!(#native_fn), buffer);
+                        if code < 0 {
+                            return Err(AeronCError::from_code(code));
+                        }
+                        let valid = if capacity == 0 {
+                            0
+                        } else {
+                            // SAFETY: C initialized the prefix through the first NUL.
+                            let bytes = unsafe { std::ffi::CStr::from_ptr(buffer) }.to_bytes();
+                            std::str::from_utf8(bytes).map_or_else(|e| e.valid_up_to(), str::len)
+                        };
+                        // SAFETY: valid covers initialized bytes that passed UTF-8 validation.
+                        unsafe { vec.set_len(valid) };
+                        Ok(code)
+                    }
+                } else {
+                    quote! {
+                        let capacity = dst_truncate_to_capacity.capacity();
+                        // SAFETY: the bytes are zeros (valid UTF-8) until truncated to a checked UTF-8 prefix.
+                        let vec = unsafe { dst_truncate_to_capacity.as_mut_vec() };
+                        // Zeroed so C never leaves uninitialised bytes behind, including when it fails without writing.
+                        vec.clear();
+                        vec.resize(capacity, 0);
+                        let result = self.#fn_name(&mut vec[..]);
+                        let len = match result {
+                            Ok(_) => {
+                                let len = std::ffi::CStr::from_bytes_until_nul(vec)
+                                    .map_or(capacity, |text| text.to_bytes().len());
+                                // C truncation can split a multi-byte character.
+                                std::str::from_utf8(&vec[..len]).map_or_else(|e| e.valid_up_to(), |s| s.len())
+                            }
+                            Err(_) => 0,
+                        };
+                        vec.truncate(len);
+                        result
+                    }
+                };
                 additional_methods.push(quote! {
     #[inline]
     #(#method_docs)*
@@ -1725,28 +1792,12 @@ impl CWrapper {
 
     #[inline]
     #(#method_docs)*
-    #[doc = "NOTE: allocation friendly method, the string capacity must be set as it will truncate string to capacity it will never grow the string. So if you pass String::new() it will write 0 chars"]
+    #[doc = "Writes into the String's existing capacity. Truncates at a UTF-8 boundary and never grows the allocation."]
     pub fn #into_method(
         &self,
         dst_truncate_to_capacity: &mut String,
     ) -> Result<i32, AeronCError> {
-        let capacity = dst_truncate_to_capacity.capacity();
-        // SAFETY: the bytes are zeros (valid UTF-8) until truncated to a checked UTF-8 prefix.
-        let vec = unsafe { dst_truncate_to_capacity.as_mut_vec() };
-        // Zeroed so C never leaves uninitialised bytes behind, including when it fails without writing.
-        vec.clear();
-        vec.resize(capacity, 0);
-        let result = self.#fn_name(&mut vec[..]);
-        let len = match result {
-            Ok(_) => {
-                let len = vec.iter().position(|&b| b == 0).unwrap_or(capacity);
-                // C truncation can split a multi-byte character.
-                std::str::from_utf8(&vec[..len]).map_or_else(|e| e.valid_up_to(), |s| s.len())
-            }
-            Err(_) => 0,
-        };
-        vec.truncate(len);
-        result
+        #write_string
     }
                         });
             }
@@ -1988,8 +2039,8 @@ impl CWrapper {
                     let commit_context = if self.type_name == "aeron_t" { quote! {
                         __context_use.commit();
                     } } else if self.type_name == "aeron_driver_t" { quote! { __context_use.commit(); } } else { quote! {} };
-                    // Parent ownership lives in ManagedCResource's dependencies. Keeping
-                    // another parent wrapper here duplicates ownership and enlarges views.
+                    // The child owner retains its parents. Keeping another parent
+                    // wrapper here duplicates ownership and enlarges views.
 
                     let new_args: Vec<TokenStream> = method
                         .arguments
@@ -2114,6 +2165,45 @@ impl CWrapper {
                         }
                     };
 
+                    let initialize = quote! {
+                        move |ctx_field| unsafe {
+                            #[cfg(feature = "log-c-bindings")]
+                            {
+                                let log_args = #init_log_expr_tokens;
+                                log::info!("{}({})", stringify!(#init_fn), log_args);
+                            }
+                            #init_fn(#(#init_args),*)
+                        }
+                    };
+                    let (create_resource, create_owner, parent_deps) = if method.fn_name == "aeron_archive_proxy_create" {
+                        (
+                            quote! { let resource_constructor = ManagedCResource::<#native_type>::initialise(#initialize)?; },
+                            quote! {{
+                                let cleanup: Option<CleanupBox<#native_type>> = #cleanup_tokens;
+                                CResource::native_with_retained(
+                                    resource_constructor,
+                                    cleanup.expect("proxy cleanup"),
+                                    |owner| {
+                                        owner.inline_value.0 = Some((
+                                            ctx_copy.inner.as_owned().expect("owned archive context").clone(),
+                                            exclusive_publication_copy.inner.as_owned().expect("owned publication").clone(),
+                                        ));
+                                    },
+                                )
+                            }},
+                            Vec::new(),
+                        )
+                    } else {
+                        (
+                            quote! {
+                                let resource_constructor = ManagedCResource::<#native_type>::new(
+                                    #initialize, #cleanup_tokens, false,
+                                )?;
+                            },
+                            quote! { CResource::new(ResourceRef::new(resource_constructor)) },
+                            parent_deps,
+                        )
+                    };
                     quote! {
                         #[inline]
                         #(#method_docs)*
@@ -2122,23 +2212,9 @@ impl CWrapper {
                             #freeze_context
                             #(#handler_keeps)*
                             #(#lets)*
-                            let resource_constructor = ManagedCResource::<#native_type>::new(
-                                move |ctx_field| unsafe {
-                                    #[cfg(feature = "log-c-bindings")]
-                                    {
-                                        let log_args = #init_log_expr_tokens;
-                                        log::info!("{}({})", stringify!(#init_fn), log_args);
-                                    }
-                                    #init_fn(#(#init_args),*)
-                                },
-                                #cleanup_tokens,
-                                false,
-                            )?;
-
+                            #create_resource
                             #commit_context
-                            let result = Self {
-                                inner: CResource::new(ResourceRef::new(resource_constructor)).into(),
-                            };
+                            let result = Self { inner: #create_owner.into() };
                             #(#parent_deps)*
                             #(#handler_deps)*
                             Ok(result)
@@ -2178,22 +2254,10 @@ impl CWrapper {
                     /// Creates zeroed native storage on the heap.
                     #zeroed_safety_docs
                     pub #zeroed_unsafety fn new_zeroed_on_heap() -> Self {
-                        let resource = ManagedCResource::<#native_type>::new(
-                            move |ctx_field| {
-                                #[cfg(feature = "extra-logging")]
-                                log::info!("creating zeroed empty resource on heap {}", stringify!(#type_name));
-                                let inst: #type_name = unsafe { std::mem::zeroed() };
-                                let inner_ptr: *mut #type_name = Box::into_raw(Box::new(inst));
-                                unsafe { *ctx_field = inner_ptr };
-                                0
-                            },
-                            None,
-                            true,
-                        ).unwrap();
-
-                        Self {
-                            inner: CResource::new(ResourceRef::new(resource)).into(),
-                        }
+                        #[cfg(feature = "extra-logging")]
+                        log::info!("creating zeroed empty resource on heap {}", stringify!(#type_name));
+                        let value: #type_name = unsafe { std::mem::zeroed() };
+                        Self { inner: CResource::owned_value(value).into() }
                     }
 
                     #[inline]
@@ -2292,21 +2356,8 @@ impl CWrapper {
                     #constructor_safety_docs
                     pub #constructor_unsafety fn new #where_clause(#(#new_args),*) -> Result<Self, AeronCError> {
                         #(#lets)*
-                        // no constructor in c bindings
-                        let r_constructor = ManagedCResource::<#native_type>::new(
-                            move |ctx_field| {
-                                let inst = #type_name { #(#init_args),* };
-                                let inner_ptr: *mut #type_name = Box::into_raw(Box::new(inst));
-                                unsafe { *ctx_field = inner_ptr };
-                                0
-                            },
-                            None,
-                            true,
-                        )?;
-
-                        let result = Self {
-                            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
-                        };
+                        let value = #type_name { #(#init_args),* };
+                        let result = Self { inner: CResource::owned_value(value).into() };
                         #(#field_handler_deps)*
                         Ok(result)
                     }
@@ -2339,15 +2390,8 @@ impl CWrapper {
 
                     let fields = if arg.is_single_mut_pointer() && wrappers.contains_key(arg.base_type()) {
                         let arg_copy = format_ident!("{}_copy", arg.name);
-                        if handle_is_archive_context(arg.base_type()) {
-                            let class = format_ident!("{}", wrappers[arg.base_type()].class_name);
-                            quote! {
-                                let #arg_copy = &#class::from_resource(#arg_name.resource().clone());
-                            }
-                        } else {
-                            // A borrow is enough to retain the owner, and single-owner handles have no Clone
-                            quote! { let #arg_copy = #arg_name; }
-                        }
+                        // The constructor borrows the argument until parent retention finishes.
+                        quote! { let #arg_copy = #arg_name; }
                     } else {
                         quote! {}
                     };
@@ -3365,7 +3409,7 @@ pub fn generate_handlers(handler: &mut CHandler, bindings: &CBinding) -> TokenSt
         /// `lock()` instead. This avoids the slot's locks and per-call `Arc` clone.
         #[derive(Clone)]
         pub struct #slot_type_name {
-            callback: CallbackSlot<std::sync::Mutex<Box<dyn FnMut(#(#fn_mut_args),*) -> #closure_return_type + Send>>>,
+            callback: CallbackSlot<std::sync::Mutex<dyn FnMut(#(#fn_mut_args),*) -> #closure_return_type + Send>>,
             on_empty: fn() -> #closure_return_type,
         }
 
@@ -3375,7 +3419,7 @@ pub fn generate_handlers(handler: &mut CHandler, bindings: &CBinding) -> TokenSt
             /// Replaces the callback. Calls already using it can finish.
             pub fn set<F>(&self, callback: F)
             where F: FnMut(#(#fn_mut_args),*) -> #closure_return_type + Send + 'static {
-                self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+                self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
             }
 
             /// Removes the callback. Calls already using it can finish.
@@ -4577,7 +4621,54 @@ pub fn generate_rust_code(
     let emits_policy = aliases.iter().all(|w| w.type_name >= wrapper.type_name);
     let pointer_storage =
         if wrapper.caches_owned_value_pointer() && aliases.iter().all(|alias| alias.caches_owned_value_pointer()) {
-            quote! { CachedPointer<Self> }
+            if matches!(
+                wrapper.type_name.as_str(),
+                "aeron_buffer_claim_t" | "aeron_header_values_t"
+            ) {
+                quote! { CachedPointer<Self, InlineResourceValue<Self>> }
+            } else {
+                quote! { CachedPointer<Self> }
+            }
+        } else if wrapper.type_name == "aeron_archive_proxy_t" {
+            // Native proxy cleanup runs before these two retained parents drop.
+            quote! { ReloadPointer<RetainedResourceValue<Option<(
+                ResourceRef<ManagedCResource<aeron_archive_context_t>>,
+                ResourceRef<ManagedCResource<aeron_exclusive_publication_t>>,
+            )>>> }
+        } else if wrapper.type_name == "aeron_image_t" {
+            // The owner keeps the subscription alive through native image release.
+            quote! { ReloadPointer<RetainedResourceValue<Option<ResourceRef<ManagedCResource<aeron_subscription_t>>>>> }
+        } else if matches!(wrapper.type_name.as_str(), "aeron_uri_string_builder_t" | "aeron_uri_t")
+            && !wrapper.opaque
+            && aliases.iter().all(|alias| alias.type_name == wrapper.type_name)
+        {
+            // Native close releases entries, not the Rust-owned struct. Parsing
+            // receives the owner's final address before storing internal pointers.
+            quote! { ReloadPointer<InlineResourceValue<Self>> }
+        } else if matches!(
+            wrapper.type_name.as_str(),
+            "aeron_archive_replay_params_t" | "aeron_archive_replication_params_t"
+        ) && !wrapper.opaque
+            && wrapper.has_default_method()
+            && !wrapper.methods.iter().any(|method| {
+                method.arguments.iter().any(Arg::is_double_mut_pointer)
+                    || ["_close", "_delete", "_destroy", "_free"]
+                        .iter()
+                        .any(|suffix| method.fn_name.ends_with(suffix))
+            })
+            && aliases.iter().all(|alias| alias.type_name == wrapper.type_name)
+        {
+            // Native init fills the existing value. Reload the owner's pointer as before.
+            if wrapper.type_name == "aeron_archive_replication_params_t" {
+                quote! {
+                    ReloadPointer<InlineResourceValue<Self, Option<(
+                        aeron_archive_encoded_credentials_t,
+                        [std::borrow::Cow<'static, [u8]>; 4],
+                    )>>>
+                }
+            } else {
+                quote! { ReloadPointer<InlineResourceValue<Self>> }
+            }
         } else {
             quote! { ReloadPointer }
         };

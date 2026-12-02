@@ -6,7 +6,7 @@
 ///
 /// Aeron can request initial credentials again when it retries a connection.
 /// Each connection retains its supplier until native cleanup finishes. Rusteron
-/// owns returned buffers until Aeron frees them or the supplier drops.
+/// owns returned vectors, with their capacity, until Aeron frees them or the supplier drops.
 /// A callback panic returns no credentials to C.
 pub trait AeronArchiveCredentials: 'static {
     fn encoded_credentials(&mut self) -> Vec<u8>;
@@ -17,17 +17,40 @@ pub trait AeronArchiveCredentials: 'static {
     }
 }
 
-struct StaticArchiveCredentials(Vec<u8>);
+// C reads these responses and returns them through on_free. The context and
+// connection dependencies retain this immutable allocation through native cleanup.
+struct StaticArchiveCredentials {
+    encoded: aeron_archive_encoded_credentials_t,
+    empty: aeron_archive_encoded_credentials_t,
+    _data: Box<[u8]>,
+}
 
-impl AeronArchiveCredentials for StaticArchiveCredentials {
-    fn encoded_credentials(&mut self) -> Vec<u8> {
-        self.0.clone()
+unsafe extern "C" fn static_archive_credentials_encoded(
+    clientd: *mut std::os::raw::c_void,
+) -> *mut aeron_archive_encoded_credentials_t {
+    // SAFETY: native registration retains this Rc allocation. C only reads the response.
+    unsafe { std::ptr::addr_of!((*clientd.cast::<StaticArchiveCredentials>()).encoded).cast_mut() }
+}
+
+unsafe extern "C" fn static_archive_credentials_challenge(
+    challenge: *mut aeron_archive_encoded_credentials_t,
+    clientd: *mut std::os::raw::c_void,
+) -> *mut aeron_archive_encoded_credentials_t {
+    // SAFETY: C supplies the challenge for this call. Match the dynamic supplier's
+    // rejection of absent or invalid challenge buffers before returning an empty response.
+    let Some(challenge) = (unsafe { challenge.as_ref() }) else {
+        return std::ptr::null_mut();
+    };
+    if challenge.length > 0 && (challenge.data.is_null() || challenge.length as usize > isize::MAX as usize) {
+        return std::ptr::null_mut();
     }
+    // SAFETY: native registration retains this immutable allocation through cleanup.
+    unsafe { std::ptr::addr_of!((*clientd.cast::<StaticArchiveCredentials>()).empty).cast_mut() }
 }
 
 struct ArchiveCredentialsBuffer {
     native: aeron_archive_encoded_credentials_t,
-    _data: Box<[u8]>,
+    _data: Vec<u8>,
 }
 
 struct ArchiveCredentialsState<T> {
@@ -36,6 +59,8 @@ struct ArchiveCredentialsState<T> {
     // The read-only supplier getters do not call on_free. The supplier owns those
     // buffers until it drops.
     allocations: Vec<Box<ArchiveCredentialsBuffer>>,
+    // Keep at most one descriptor after free. Credential bytes are released immediately.
+    recycled: Option<Box<ArchiveCredentialsBuffer>>,
 }
 
 impl<T> ArchiveCredentialsState<T> {
@@ -43,14 +68,15 @@ impl<T> ArchiveCredentialsState<T> {
         let Ok(length) = u32::try_from(bytes.len()) else {
             return std::ptr::null_mut();
         };
-        let data = bytes.into_boxed_slice();
-        let mut buffer = Box::new(ArchiveCredentialsBuffer {
-            native: aeron_archive_encoded_credentials_t {
-                data: data.as_ptr().cast(),
-                length,
-            },
-            _data: data,
-        });
+        let data = bytes;
+        let native = aeron_archive_encoded_credentials_t { data: data.as_ptr().cast(), length };
+        let mut buffer = if let Some(mut buffer) = self.recycled.take() {
+            buffer.native = native;
+            buffer._data = data;
+            buffer
+        } else {
+            Box::new(ArchiveCredentialsBuffer { native, _data: data })
+        };
         let pointer = &mut buffer.native as *mut _;
         self.allocations.push(buffer);
         pointer
@@ -110,7 +136,12 @@ unsafe extern "C" fn archive_credentials_free<T: AeronArchiveCredentials>(
         .iter()
         .position(|buffer| std::ptr::eq(&buffer.native, credentials))
     {
-        state.allocations.swap_remove(index);
+        let mut buffer = state.allocations.swap_remove(index);
+        // C has returned this response. Release its bytes before caching the descriptor.
+        buffer._data = Vec::new();
+        buffer.native.data = std::ptr::null();
+        buffer.native.length = 0;
+        state.recycled = Some(buffer);
     }
 }
 
@@ -127,11 +158,35 @@ impl AeronArchiveContext {
     /// }
     /// ```
     ///
+    /// Requests reuse one immutable response. The context and its connections retain the storage.
     /// Changing this context does not change credentials already copied into a connection.
     pub fn set_credentials(&mut self, credentials: &[u8]) -> Result<(), AeronCError> {
-        u32::try_from(credentials.len())
+        self.inner.check_configurable()?;
+        let length = u32::try_from(credentials.len())
             .map_err(|_| AeronCError::with_message(-1, "credentials exceed the native u32 length limit"))?;
-        self.set_credentials_supplier_handler(StaticArchiveCredentials(credentials.to_vec()))
+        let data: Box<[u8]> = credentials.into();
+        let state = std::rc::Rc::new(StaticArchiveCredentials {
+            encoded: aeron_archive_encoded_credentials_t { data: data.as_ptr().cast(), length },
+            empty: aeron_archive_encoded_credentials_t { data: c"".as_ptr(), length: 0 },
+            _data: data,
+        });
+        // SAFETY: C reads these fixed responses. The dependency retains the Rc for
+        // this context and every connection snapshot. No per-response free is needed.
+        let code = unsafe {
+            aeron_archive_context_set_credentials_supplier(
+                self.get_inner(),
+                Some(static_archive_credentials_encoded),
+                Some(static_archive_credentials_challenge),
+                None,
+                std::rc::Rc::as_ptr(&state).cast_mut().cast(),
+            )
+        };
+        if code < 0 {
+            return Err(AeronCError::from_code(code));
+        }
+        self.inner.as_owned().unwrap()
+            .replace_callback_dependency("archive_credentials", Some(state));
+        Ok(())
     }
 
     /// Set a credentials supplier for initial authentication and challenge responses.
@@ -146,6 +201,7 @@ impl AeronArchiveContext {
         let handler = Handler::new(ArchiveCredentialsState {
             supplier,
             allocations: Vec::new(),
+            recycled: None,
         });
         // SAFETY: these callbacks use the registered Handler's type. The native
         // setter stores its pointer. The context retains the Handler through cleanup
@@ -269,7 +325,7 @@ impl<S: ResourceStorage<aeron_archive_persistent_subscription_context_t>> AeronA
         if result < 0 {
             return Err(AeronCError::from_code(result));
         }
-        owner.replace_callback_dependency("persistent_subscription_client", Some(client_owner.clone()));
+        owner.replace_resource_dependency("persistent_subscription_client", client_owner.clone());
         Ok(result)
     }
 
@@ -287,7 +343,7 @@ impl<S: ResourceStorage<aeron_archive_persistent_subscription_context_t>> AeronA
             .inner
             .as_owned()
             .ok_or_else(|| AeronCError::with_message(-1, "archive context requires owning storage"))?;
-        let copy = ResourceRef::new(ManagedCResource::<aeron_archive_context_t>::new(
+        let mut copy = ManagedCResource::<aeron_archive_context_t>::new(
             |copy| unsafe {
                 let source = context.get_inner();
                 let result = aeron_archive_context_duplicate(copy, source);
@@ -307,15 +363,15 @@ impl<S: ResourceStorage<aeron_archive_persistent_subscription_context_t>> AeronA
             },
             Some(Box::new(|copy| unsafe { aeron_archive_context_close(*copy) })),
             false,
-        )?);
-        copy.add_handle_dependency(context);
-        copy.copy_dependencies_from(context_owner);
+        )?;
+        copy.retain_parent_with_dependencies(context_owner);
+        let copy = ResourceRef::new(copy);
         let result =
             unsafe { aeron_archive_persistent_subscription_context_set_archive_context(self.get_inner(), copy.get()) };
         if result < 0 {
             return Err(AeronCError::from_code(result));
         }
-        owner.replace_callback_dependency("persistent_subscription_archive_context", Some(copy));
+        owner.replace_resource_dependency("persistent_subscription_archive_context", copy);
         Ok(result)
     }
 }
@@ -567,6 +623,20 @@ impl AeronArchiveReplayParamsBuilder {
         self
     }
 
+    /// Build parameters in inline storage without a Rust heap owner.
+    /// Native replay calls borrow them only until the call returns.
+    #[inline]
+    pub fn build_inline(self) -> AeronArchiveReplayParams<Inline<aeron_archive_replay_params_t>> {
+        AeronArchiveReplayParams::from_native(aeron_archive_replay_params_t {
+            bounding_limit_counter_id: self.bounding_limit_counter_id,
+            file_io_max_length: self.file_io_max_length,
+            position: self.position,
+            length: self.length,
+            replay_token: self.replay_token,
+            subscription_registration_id: self.subscription_registration_id,
+        })
+    }
+
     pub fn build(self) -> Result<AeronArchiveReplayParams, AeronCError> {
         AeronArchiveReplayParams::new(
             self.bounding_limit_counter_id,
@@ -600,20 +670,41 @@ impl std::ops::Deref for AeronArchiveReplicationParamsOwned {
 pub struct AeronArchiveReplicationParamsBuilder {
     stop_position: Option<i64>,
     dst_recording_id: Option<i64>,
-    live_destination: Option<String>,
-    replication_channel: Option<String>,
-    src_response_channel: Option<String>,
+    live_destination: Option<Result<Vec<u8>, std::ffi::NulError>>,
+    replication_channel: Option<Result<Vec<u8>, std::ffi::NulError>>,
+    src_response_channel: Option<Result<Vec<u8>, std::ffi::NulError>>,
     channel_tag_id: Option<i64>,
     subscription_tag_id: Option<i64>,
     file_io_max_length: Option<i32>,
     replication_session_id: Option<i32>,
-    encoded_credentials: Option<String>,
+    encoded_credentials: Option<Result<Vec<u8>, std::ffi::NulError>>,
 }
 
 impl AeronArchiveReplicationParams {
     pub fn builder() -> AeronArchiveReplicationParamsBuilder {
         AeronArchiveReplicationParamsBuilder::default()
     }
+}
+
+// Keep the terminator and spare capacity when a setter replaces its text.
+fn replace_replication_text(
+    slot: &mut Option<Result<Vec<u8>, std::ffi::NulError>>,
+    value: &str,
+) {
+    if let Some(Ok(bytes)) = slot.as_mut() {
+        if !value.as_bytes().contains(&0) {
+            if bytes.len() == value.len() + 1 {
+                bytes[..value.len()].copy_from_slice(value.as_bytes());
+                return;
+            }
+            bytes.clear();
+            bytes.reserve(value.len() + 1);
+            bytes.extend_from_slice(value.as_bytes());
+            bytes.push(0);
+            return;
+        }
+    }
+    *slot = Some(std::ffi::CString::new(value).map(std::ffi::CString::into_bytes_with_nul));
 }
 
 impl AeronArchiveReplicationParamsBuilder {
@@ -631,19 +722,19 @@ impl AeronArchiveReplicationParamsBuilder {
 
     /// Merge to this live destination once caught up (default: no merge).
     pub fn live_destination(mut self, destination: &str) -> Self {
-        self.live_destination = Some(destination.to_string());
+        replace_replication_text(&mut self.live_destination, destination);
         self
     }
 
     /// Channel to replicate over (default: the context's replication channel).
     pub fn replication_channel(mut self, channel: &str) -> Self {
-        self.replication_channel = Some(channel.to_string());
+        replace_replication_text(&mut self.replication_channel, channel);
         self
     }
 
     /// Source archive response channel when replicating over response channels.
     pub fn src_response_channel(mut self, channel: &str) -> Self {
-        self.src_response_channel = Some(channel.to_string());
+        replace_replication_text(&mut self.src_response_channel, channel);
         self
     }
 
@@ -673,46 +764,106 @@ impl AeronArchiveReplicationParamsBuilder {
 
     /// Credentials passed to the source archive (simple authentication only).
     pub fn encoded_credentials(mut self, credentials: &str) -> Self {
-        self.encoded_credentials = Some(credentials.to_string());
+        replace_replication_text(&mut self.encoded_credentials, credentials);
         self
     }
 
+    /// Borrow parameters for one synchronous native call without an owning params allocation.
+    /// The builder retains its strings and can be reused after the call.
+    ///
+    /// ```compile_fail
+    /// use rusteron_archive::AeronArchiveReplicationParams;
+    /// let builder = AeronArchiveReplicationParams::builder();
+    /// let escaped = builder.with_params(|params| params.encoded_credentials()).unwrap();
+    /// escaped.length();
+    /// ```
+    #[inline]
+    pub fn with_params<R>(&self,
+        call: impl for<'a> FnOnce(&AeronArchiveReplicationParams<ScopedInline<'a, aeron_archive_replication_params_t>>) -> R,
+    ) -> Result<R, AeronCError> {
+        fn text(value: &Option<Result<Vec<u8>, std::ffi::NulError>>) -> Result<&std::ffi::CStr, AeronCError> {
+            match value {
+                Some(Ok(value)) => {
+                    // SAFETY: setters retain one trailing NUL and reject interior NULs.
+                    Ok(unsafe { std::ffi::CStr::from_bytes_with_nul_unchecked(value) })
+                },
+                Some(Err(_)) => Err(AeronCError::from_code(PARSE_CSTR_ERROR_CODE)),
+                None => Ok(c""),
+            }
+        }
+        let live = text(&self.live_destination)?;
+        let channel = text(&self.replication_channel)?;
+        let response = text(&self.src_response_channel)?;
+        let credentials = text(&self.encoded_credentials)?;
+        let length = u32::try_from(credentials.to_bytes().len())
+            .map_err(|_| AeronCError::with_message(-1, "credentials exceed the native u32 length limit"))?;
+        let mut credentials = aeron_archive_encoded_credentials_t { data: credentials.as_ptr(), length };
+        let mut native = std::mem::MaybeUninit::uninit();
+        // SAFETY: C initializes every field before Rust reads the parameters.
+        let code = unsafe { aeron_archive_replication_params_init(native.as_mut_ptr()) };
+        if code < 0 { return Err(AeronCError::from_code(code)); }
+        let mut native = unsafe { native.assume_init() };
+        if let Some(value) = self.stop_position { native.stop_position = value; }
+        if let Some(value) = self.dst_recording_id { native.dst_recording_id = value; }
+        if let Some(value) = self.channel_tag_id { native.channel_tag_id = value; }
+        if let Some(value) = self.subscription_tag_id { native.subscription_tag_id = value; }
+        if let Some(value) = self.file_io_max_length { native.file_io_max_length = value; }
+        if let Some(value) = self.replication_session_id { native.replication_session_id = value; }
+        native.live_destination = live.as_ptr();
+        native.replication_channel = channel.as_ptr();
+        native.src_response_channel = response.as_ptr();
+        native.encoded_credentials = &raw mut credentials;
+        // The closure cannot return a view of these parameters or their stack descriptor.
+        let params = AeronArchiveReplicationParams::from_resource(ScopedInline {
+            value: Inline::new(native), _owner: std::marker::PhantomData,
+        });
+        Ok(call(&params))
+    }
+
     pub fn build(self) -> Result<AeronArchiveReplicationParamsOwned, AeronCError> {
-        let c_string = |value: Option<String>| {
-            std::ffi::CString::new(value.unwrap_or_default())
-                .map_err(|_| AeronCError::from_code(PARSE_CSTR_ERROR_CODE))
+        let c_string = |value: Option<Result<Vec<u8>, std::ffi::NulError>>| {
+            match value {
+                Some(value) => value.map(std::borrow::Cow::Owned)
+                    .map_err(|_| AeronCError::from_code(PARSE_CSTR_ERROR_CODE)),
+                None => Ok(std::borrow::Cow::Borrowed(&b"\0"[..])),
+            }
         };
         let live_destination = c_string(self.live_destination)?;
         let replication_channel = c_string(self.replication_channel)?;
         let src_response_channel = c_string(self.src_response_channel)?;
         let credentials_str = c_string(self.encoded_credentials)?;
-        let credentials_len = u32::try_from(credentials_str.as_bytes().len())
+        let credentials_len = u32::try_from(credentials_str.len() - 1)
             .map_err(|_| AeronCError::with_message(-1, "credentials exceed the native u32 length limit"))?;
-        // Params and their clones must keep all native pointers valid.
-        let credentials = unsafe { AeronArchiveEncodedCredentials::new(&credentials_str, credentials_len)? };
-        let params = unsafe {
-            AeronArchiveReplicationParams::new(
-                self.stop_position.unwrap_or(AERON_NULL_VALUE as i64),
-                self.dst_recording_id.unwrap_or(AERON_NULL_VALUE as i64),
-                &live_destination,
-                &replication_channel,
-                &src_response_channel,
-                self.channel_tag_id.unwrap_or(AERON_NULL_VALUE as i64),
-                self.subscription_tag_id.unwrap_or(AERON_NULL_VALUE as i64),
-                self.file_io_max_length.unwrap_or(AERON_NULL_VALUE),
-                self.replication_session_id.unwrap_or(AERON_NULL_VALUE),
-                &credentials,
-            )?
+        let inputs = (
+            aeron_archive_encoded_credentials_t { data: credentials_str.as_ptr().cast(), length: credentials_len },
+            [live_destination, replication_channel, src_response_channel, credentials_str],
+        );
+        let native = aeron_archive_replication_params_t {
+            stop_position: self.stop_position.unwrap_or(AERON_NULL_VALUE as i64),
+            dst_recording_id: self.dst_recording_id.unwrap_or(AERON_NULL_VALUE as i64),
+            live_destination: std::ptr::null(),
+            replication_channel: std::ptr::null(),
+            src_response_channel: std::ptr::null(),
+            channel_tag_id: self.channel_tag_id.unwrap_or(AERON_NULL_VALUE as i64),
+            subscription_tag_id: self.subscription_tag_id.unwrap_or(AERON_NULL_VALUE as i64),
+            file_io_max_length: self.file_io_max_length.unwrap_or(AERON_NULL_VALUE),
+            replication_session_id: self.replication_session_id.unwrap_or(AERON_NULL_VALUE),
+            encoded_credentials: std::ptr::null_mut(),
         };
-        params.inner.add_dependency((
-            credentials,
-            [
-                live_destination,
-                replication_channel,
-                src_response_channel,
-                credentials_str,
-            ],
-        ));
+        let params = AeronArchiveReplicationParams::from_resource(CResource::owned_value(native));
+        let owner = params.inner.as_owned().expect("owned replication parameters");
+        // SAFETY: this owner has its final address and is not shared yet. Store
+        // the descriptor before pointing the native params into its retained data.
+        unsafe {
+            let retained = &mut *owner.inline_value._retained.get();
+            *retained = Some(inputs);
+            let inputs = retained.as_mut().unwrap();
+            let native = &mut *params.get_inner();
+            native.live_destination = inputs.1[0].as_ptr().cast();
+            native.replication_channel = inputs.1[1].as_ptr().cast();
+            native.src_response_channel = inputs.1[2].as_ptr().cast();
+            native.encoded_credentials = &raw mut inputs.0;
+        }
         Ok(AeronArchiveReplicationParamsOwned { params })
     }
 }

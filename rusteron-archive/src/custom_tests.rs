@@ -248,6 +248,9 @@ fn replay_builder_defaults_match_native_defaults() -> Result<(), AeronCError> {
     let params = AeronArchiveReplayParams::builder().build()?;
     // SAFETY: params owns this initialized scalar-only struct.
     assert_eq!(unsafe { *params.get_inner_ref() }, native);
+    let inline = AeronArchiveReplayParams::builder().build_inline();
+    // SAFETY: the inline parameters own this scalar-only struct.
+    assert_eq!(unsafe { *inline.get_inner_ref() }, native);
     Ok(())
 }
 
@@ -321,13 +324,10 @@ fn replication_params_clone_retains_strings_and_credentials_after_builder_owner_
         .encoded_credentials(&String::from("credentials"))
         .build()?;
     let params = AeronArchiveReplicationParams::clone(&owned);
-    let owner = params.inner.as_owned().unwrap();
-    assert_eq!(
-        owner.dependency_len(),
-        1,
-        "the params owner retains the input allocations"
-    );
+    let pointer = params.get_inner();
+    assert_eq!(pointer, owned.get_inner());
     drop(owned);
+    assert_eq!(params.get_inner(), pointer);
     assert_eq!(params.stop_position(), 4096);
     assert_eq!(params.dst_recording_id(), 17);
     assert_eq!(params.channel_tag_id(), 31);
@@ -353,6 +353,29 @@ fn replication_builder_rejects_embedded_nuls_in_each_string() {
     ] {
         assert!(builder.build().is_err());
     }
+}
+
+#[test]
+fn replication_builder_clones_owned_c_strings_and_allows_replacement_after_invalid_input() {
+    let builder = {
+        let text = String::from("aeron:ipc?alias=é☃");
+        AeronArchiveReplicationParams::builder()
+            .live_destination("bad\0value")
+            .live_destination(&text)
+            .replication_channel(&text)
+            .src_response_channel(&text)
+            .encoded_credentials("é☃")
+    };
+    let first = builder.clone().build().unwrap();
+    let second = builder.build().unwrap();
+    drop(first);
+    assert_eq!(second.live_destination(), "aeron:ipc?alias=é☃");
+    assert_eq!(second.replication_channel(), "aeron:ipc?alias=é☃");
+    assert_eq!(second.src_response_channel(), "aeron:ipc?alias=é☃");
+    assert_eq!(second.encoded_credentials().data(), "é☃");
+    let invalid = AeronArchiveReplicationParams::builder().encoded_credentials("bad\0value");
+    assert!(invalid.clone().build().is_err());
+    assert!(invalid.build().is_err());
 }
 
 #[test]
@@ -477,3 +500,172 @@ descriptor_poller!(
     recording_subscription_descriptor_consumer_clientd,
     remaining_subscription_count
 );
+
+#[test]
+fn scoped_replication_params_survive_callback_panic_and_reuse_with_new_scalars() {
+    let mut builder = AeronArchiveReplicationParams::builder()
+        .stop_position(4096)
+        .extend_recording(17)
+        .channel_tag_id(31)
+        .subscription_tag_id(32)
+        .file_io_max_length(65536)
+        .replication_session_id(9)
+        .live_destination("é☃")
+        .encoded_credentials("credentials");
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        builder
+            .with_params(|params| {
+                assert_eq!(params.live_destination(), "é☃");
+                panic!("test scoped replication callback panic");
+            })
+            .unwrap();
+    }));
+    assert!(panic.is_err());
+    builder = builder.stop_position(8192);
+    builder
+        .with_params(|params| {
+            assert_eq!(params.stop_position(), 8192);
+            assert_eq!(params.dst_recording_id(), 17);
+            assert_eq!(params.channel_tag_id(), 31);
+            assert_eq!(params.subscription_tag_id(), 32);
+            assert_eq!(params.file_io_max_length(), 65536);
+            assert_eq!(params.replication_session_id(), 9);
+            assert_eq!(params.live_destination(), "é☃");
+            assert_eq!(params.replication_channel(), "");
+            assert_eq!(params.src_response_channel(), "");
+            assert_eq!(params.encoded_credentials().data(), "credentials");
+        })
+        .unwrap();
+}
+
+#[test]
+fn scoped_replication_rejects_invalid_strings_before_callback() {
+    for builder in [
+        AeronArchiveReplicationParams::builder().live_destination("bad\0value"),
+        AeronArchiveReplicationParams::builder().replication_channel("bad\0value"),
+        AeronArchiveReplicationParams::builder().src_response_channel("bad\0value"),
+        AeronArchiveReplicationParams::builder().encoded_credentials("bad\0value"),
+    ] {
+        assert!(
+            builder
+                .with_params(|_| panic!("invalid params reached the callback"))
+                .is_err()
+        );
+    }
+}
+
+fn set_replication_text(
+    builder: AeronArchiveReplicationParamsBuilder,
+    text: &str,
+) -> AeronArchiveReplicationParamsBuilder {
+    builder
+        .live_destination(text)
+        .replication_channel(text)
+        .src_response_channel(text)
+        .encoded_credentials(text)
+}
+
+#[test]
+fn replication_text_updates_reuse_storage_without_changing_native_fields() {
+    for length in [0, 32, 256, 1408] {
+        let ascii = "x".repeat(length);
+        let unicode = "é".repeat(length / 2);
+        let mut builder = Some(set_replication_text(AeronArchiveReplicationParams::builder(), &ascii));
+        crate::test_alloc::assert_no_heap_allocation(|| {
+            for text in [&unicode, &ascii, &unicode] {
+                let updated = set_replication_text(builder.take().unwrap(), text);
+                updated
+                    .with_params(|params| {
+                        let native = params.get_inner();
+                        // SAFETY: with_params retains all four strings through this call.
+                        unsafe {
+                            for pointer in [
+                                (*native).live_destination,
+                                (*native).replication_channel,
+                                (*native).src_response_channel,
+                            ] {
+                                assert_eq!(std::ffi::CStr::from_ptr(pointer).to_bytes(), text.as_bytes());
+                            }
+                            let credentials = &*(*native).encoded_credentials;
+                            assert_eq!(credentials.length as usize, text.len());
+                            assert_eq!(std::ffi::CStr::from_ptr(credentials.data).to_bytes(), text.as_bytes());
+                        }
+                    })
+                    .unwrap();
+                builder = Some(updated);
+            }
+        });
+        let owned = builder.take().unwrap().build().unwrap();
+        drop(ascii);
+        assert_eq!(owned.live_destination(), unicode);
+        assert_eq!(owned.replication_channel(), unicode);
+        assert_eq!(owned.src_response_channel(), unicode);
+    }
+}
+
+#[test]
+fn replication_text_updates_resize_reject_nuls_and_recover() {
+    let mut builder = AeronArchiveReplicationParams::builder();
+    for text in ["short", "a longer replacement", "", "é🦀"] {
+        builder = set_replication_text(builder, text);
+        let copy = builder.clone().build().unwrap();
+        assert_eq!(copy.live_destination(), text);
+        assert_eq!(copy.replication_channel(), text);
+        assert_eq!(copy.src_response_channel(), text);
+    }
+    for field in 0..4 {
+        for invalid in ["\0value", "va\0lue", "value\0"] {
+            let valid = set_replication_text(AeronArchiveReplicationParams::builder(), "before");
+            let invalid = match field {
+                0 => valid.live_destination(invalid),
+                1 => valid.replication_channel(invalid),
+                2 => valid.src_response_channel(invalid),
+                _ => valid.encoded_credentials(invalid),
+            };
+            let mut invoked = false;
+            assert!(invalid.with_params(|_| invoked = true).is_err());
+            assert!(!invoked);
+            assert!(invalid.clone().build().is_err());
+            let restored = set_replication_text(invalid, "after").build().unwrap();
+            assert_eq!(restored.live_destination(), "after");
+        }
+    }
+}
+
+#[test]
+fn replication_text_length_changes_reuse_capacity_and_keep_native_fields_valid() {
+    let longest = "x".repeat(1408);
+    let unicode = "é🦀".repeat(32);
+    let mut builder = Some(set_replication_text(AeronArchiveReplicationParams::builder(), &longest));
+    crate::test_alloc::assert_no_heap_allocation(|| {
+        for text in ["", "short", unicode.as_str(), longest.as_str(), ""] {
+            let updated = set_replication_text(builder.take().unwrap(), text);
+            updated
+                .with_params(|params| {
+                    // SAFETY: the builder owns every string until this call returns.
+                    unsafe {
+                        let native = &*params.get_inner();
+                        for pointer in [
+                            native.live_destination,
+                            native.replication_channel,
+                            native.src_response_channel,
+                        ] {
+                            assert_eq!(std::ffi::CStr::from_ptr(pointer).to_bytes(), text.as_bytes());
+                        }
+                        let credentials = &*native.encoded_credentials;
+                        assert_eq!(credentials.length as usize, text.len());
+                        assert_eq!(std::ffi::CStr::from_ptr(credentials.data).to_bytes(), text.as_bytes());
+                    }
+                })
+                .unwrap();
+            builder = Some(updated);
+        }
+    });
+    let builder = set_replication_text(builder.unwrap(), &unicode);
+    let cloned = builder.clone();
+    let changed = set_replication_text(builder, "different").build().unwrap();
+    let original = cloned.build().unwrap();
+    drop(unicode);
+    assert_eq!(original.live_destination(), "é🦀".repeat(32));
+    assert_eq!(changed.live_destination(), "different");
+}

@@ -6577,3 +6577,48 @@ mod tests {
         }
     }
 }
+
+/// Borrowed vectors cannot outlive their buffers.
+///
+/// ```compile_fail,E0597
+/// # use rusteron_client::AeronIoSlice;
+/// let vectors;
+/// {
+///     let bytes = vec![1; 32];
+///     vectors = [AeronIoSlice::new(&bytes)];
+/// }
+/// assert_eq!(vectors[0].len(), 32);
+/// ```
+#[cfg(doctest)]
+mod vectored_borrow_contract {}
+
+/// Scoped image references cannot escape the lookup closure.
+///
+/// ```compile_fail
+/// # use rusteron_client::{AeronSubscription, AeronImageRef};
+/// fn escape(subscription: &AeronSubscription) -> &AeronImageRef {
+///     subscription.with_image_at_index(0, |image| image).unwrap()
+/// }
+/// ```
+///
+/// Closing the borrowed subscription would consume it before image release.
+///
+/// ```compile_fail
+/// # use rusteron_client::AeronSubscription;
+/// fn close_during_lookup(subscription: AeronSubscription) {
+///     subscription.with_image_at_index(0, |_| subscription.close().unwrap());
+/// }
+/// ```
+#[cfg(doctest)]
+mod scoped_image_borrow_contract {}
+
+/// A parsed URI reference cannot escape the parsing closure.
+///
+/// ```compile_fail
+/// # use rusteron_client::{AeronUri, AeronUriRef};
+/// fn escape() -> &'static AeronUriRef {
+///     AeronUri::with_parsed(c"aeron:ipc", |uri| uri).unwrap()
+/// }
+/// ```
+#[cfg(doctest)]
+mod scoped_uri_borrow_contract {}

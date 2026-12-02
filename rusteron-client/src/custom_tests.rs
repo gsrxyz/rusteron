@@ -469,6 +469,95 @@ fn idle_strategy_strings_match_the_c_loader_names() {
 }
 
 #[test]
+fn uri_constant_setters_match_their_native_values() {
+    let builder = AeronUriStringBuilder::ipc().unwrap();
+    for media in [Media::Ipc, Media::Udp] {
+        assert_eq!(media.as_c_str().to_bytes(), media.as_str().as_bytes());
+        assert!(std::ptr::eq(builder.media(media).unwrap(), &builder));
+        // SAFETY: this read ends before the next builder mutation.
+        assert_eq!(unsafe { builder.get(c"__media") }, media.as_str());
+    }
+    for mode in [ControlMode::Manual, ControlMode::Dynamic, ControlMode::Response] {
+        assert_eq!(mode.as_c_str().to_bytes(), mode.as_str().as_bytes());
+        assert!(std::ptr::eq(builder.control_mode(mode).unwrap(), &builder));
+        // SAFETY: this read ends before the next builder mutation.
+        assert_eq!(unsafe { builder.get(c"control-mode") }, mode.as_str());
+    }
+    type Setter = fn(&AeronUriStringBuilder, bool) -> Result<&AeronUriStringBuilder, AeronCError>;
+    let setters: [(Setter, &std::ffi::CStr); 8] = [
+        (AeronUriStringBuilder::sparse_term, c"sparse"),
+        (AeronUriStringBuilder::reliable, c"reliable"),
+        (AeronUriStringBuilder::eos, c"eos"),
+        (AeronUriStringBuilder::tether, c"tether"),
+        (AeronUriStringBuilder::group, c"group"),
+        (AeronUriStringBuilder::rejoin, c"rejoin"),
+        (AeronUriStringBuilder::spies_simulate_connection, c"ssc"),
+        (AeronUriStringBuilder::ats, c"ats"),
+    ];
+    for flag in [false, true] {
+        for (setter, key) in setters {
+            assert!(std::ptr::eq(setter(&builder, flag).unwrap(), &builder));
+            // SAFETY: this read ends before the next builder mutation.
+            assert_eq!(unsafe { builder.get(key) }, if flag { "true" } else { "false" });
+        }
+    }
+}
+
+#[test]
+fn local_reserved_slot_drops_callbacks_after_releasing_its_borrow() {
+    struct ReplaceOnDrop(AeronReservedValueSupplierLocalSlot);
+    impl Drop for ReplaceOnDrop {
+        fn drop(&mut self) {
+            self.0.set(|_| 21);
+        }
+    }
+    let mut slot = AeronReservedValueSupplierLocalSlot::new(|| 0);
+    let captured = ReplaceOnDrop(slot.clone());
+    slot.set(move |_| {
+        let _ = &captured;
+        7
+    });
+    assert_eq!(slot.handle_aeron_reserved_value_supplier(&mut []), 7);
+    slot.clear();
+    assert_eq!(slot.handle_aeron_reserved_value_supplier(&mut []), 21);
+    slot.clear();
+    assert_eq!(slot.handle_aeron_reserved_value_supplier(&mut []), 0);
+}
+
+#[test]
+fn uri_text_setters_copy_values_and_reject_nuls_at_the_stack_boundary() {
+    let builder = AeronUriStringBuilder::ipc().unwrap();
+    for length in [0, 1, 32, 256, 511, 512, 513, 1408, 2047, 2048, 2049, 4095] {
+        let text = "x".repeat(length);
+        assert!(std::ptr::eq(builder.put_str(c"alias", &text).unwrap(), &builder));
+        drop(text);
+        // SAFETY: C owns the copy and no mutation overlaps this comparison.
+        assert_eq!(unsafe { builder.get(c"alias") }, "x".repeat(length));
+        for offset in [0, length / 2, length] {
+            let mut invalid = "x".repeat(length);
+            invalid.insert(offset, '\0');
+            assert_eq!(
+                builder.put_str(c"alias", &invalid).unwrap_err().code,
+                PARSE_CSTR_ERROR_CODE
+            );
+            assert_eq!(builder.remove_str(&invalid).unwrap_err().code, PARSE_CSTR_ERROR_CODE);
+            // SAFETY: rejected input never reaches C, so the stored copy is intact.
+            assert_eq!(unsafe { builder.get(c"alias") }, "x".repeat(length));
+        }
+        let key = "k".repeat(length);
+        let native_key = key.clone().into_c_string();
+        builder.put_str(&native_key, "remove me").unwrap();
+        builder.remove_str(&key).unwrap();
+        // SAFETY: the removal completed before reading the missing value.
+        assert_eq!(unsafe { builder.get(&native_key) }, "");
+    }
+    builder.alias("保存🦀").unwrap();
+    assert!(builder.alias("bad|value").is_err());
+    // SAFETY: C rejects the separator before mutating the stored alias.
+    assert_eq!(unsafe { builder.get(c"alias") }, "保存🦀");
+}
+
+#[test]
 fn uri_builder_reinitialization_removal_and_output_reuse() -> Result<(), AeronCError> {
     let builder = AeronUriStringBuilder::ipc()?;
     builder.alias("before")?;
@@ -497,6 +586,45 @@ fn uri_builder_reinitialization_removal_and_output_reuse() -> Result<(), AeronCE
         assert_eq!(unsafe { builder.get(c"control") }, "127.0.0.1:40124");
         // SAFETY: the comparison ends before the next builder mutation.
         assert_eq!(unsafe { builder.get(c"control-mode") }, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn uri_fresh_builders_keep_shared_cleanup_and_reinitialization() -> Result<(), AeronCError> {
+    for builder in [
+        AeronUriStringBuilder::ipc()?,
+        AeronUriStringBuilder::udp("127.0.0.1:40123")?,
+        AeronUriStringBuilder::udp_control("127.0.0.1:40124", ControlMode::Dynamic)?,
+        "aeron:ipc?alias=original".parse::<AeronUriStringBuilder>()?,
+    ] {
+        let shared = builder.clone();
+        drop(builder);
+        shared.alias("after owner drop")?;
+        let retained = shared.clone();
+        shared.init_on_string(c"aeron:ipc?alias=reinitialized")?;
+        drop(shared);
+        // SAFETY: retained owns the native builder throughout this read.
+        assert_eq!(unsafe { retained.get(c"alias") }, "reinitialized");
+        for _ in 0..4 {
+            assert!(retained.init_on_string(c"missing-prefix").is_err());
+            retained.init_on_string(c"aeron:ipc?alias=recovered")?;
+            // SAFETY: native initialization succeeded before this read.
+            assert_eq!(unsafe { retained.get(c"alias") }, "recovered");
+        }
+        retained.init_new()?;
+        retained.media(Media::Ipc)?.alias("restored")?;
+        assert_eq!(retained.build(256)?, "aeron:ipc?alias=restored");
+    }
+    for text in ["", "missing-prefix", "prefix:wrong", "aeron:ipc?alias=valid|=invalid"] {
+        let input = std::ffi::CString::new(text).unwrap();
+        // SAFETY: the native initializer accepts zeroed storage and copies input.
+        let mut native: aeron_uri_string_builder_t = unsafe { std::mem::zeroed() };
+        let code = unsafe { aeron_uri_string_builder_init_on_string(&raw mut native, input.as_ptr()) };
+        // Native parse errors close partial state. Repeated close is valid.
+        unsafe { aeron_uri_string_builder_close(&raw mut native) };
+        assert!(code < 0, "native parser accepted {text}");
+        assert!(text.parse::<AeronUriStringBuilder>().is_err(), "{text}");
     }
     Ok(())
 }
@@ -718,4 +846,61 @@ fn uri_timestamp_offsets_accept_reserved_as_a_value() -> Result<(), AeronCError>
     assert!(channel.contains("channel-rcv-ts-offset=reserved"));
     assert!(channel.contains("channel-snd-ts-offset=reserved"));
     Ok(())
+}
+
+#[test]
+fn inline_uri_builder_keeps_native_parameters_after_moves_and_unwinds() {
+    let mut builders = Vec::new();
+    for length in [0, 32, 256, 511, 512, 1408] {
+        let value = "x".repeat(length);
+        let builder = AeronUriStringBuilderStack::new().unwrap();
+        builder
+            .media(Media::Ipc)
+            .unwrap()
+            .alias(&value)
+            .unwrap()
+            .term_length("64k")
+            .unwrap();
+        let expected = AeronUriStringBuilder::ipc().unwrap();
+        expected.alias(&value).unwrap().term_length("64k").unwrap();
+        assert_eq!(builder.build(8192).unwrap(), expected.build(8192).unwrap());
+        assert!(builder.alias("bad\0value").is_err());
+        assert!(builder.put_str(c"bad|key", "value").is_err());
+        builders.push((builder, value));
+    }
+    builders.reserve(128);
+    for (builder, value) in &builders {
+        // SAFETY: the comparison finishes before the next builder mutation.
+        assert_eq!(unsafe { builder.get(c"alias") }, value);
+        builder.remove(c"alias").unwrap();
+        assert!(!builder.build(8192).unwrap().contains("alias="));
+    }
+    let payload = std::panic::catch_unwind(|| {
+        let builder = AeronUriStringBuilderStack::new().unwrap();
+        builder.media(Media::Udp).unwrap().endpoint("127.0.0.1:40123").unwrap();
+        panic!("inline URI cleanup");
+    })
+    .unwrap_err();
+    assert_eq!(payload.downcast_ref::<&str>(), Some(&"inline URI cleanup"));
+}
+
+#[test]
+fn uri_text_below_two_kib_uses_no_rust_heap_storage() {
+    let builder = AeronUriStringBuilder::ipc().unwrap();
+    for text in [
+        "x".repeat(32),
+        "x".repeat(256),
+        "x".repeat(1408),
+        "x".repeat(2047),
+        "é".repeat(704),
+    ] {
+        let key = text.clone().into_c_string();
+        builder.put(&key, c"remove me").unwrap();
+        crate::test_alloc::assert_no_heap_allocation(|| {
+            builder.put_str(c"alias", &text).unwrap();
+            builder.remove_str(&text).unwrap();
+        });
+        // SAFETY: C owns this string and no builder mutation overlaps the read.
+        assert_eq!(unsafe { builder.get(c"alias") }, text);
+    }
 }

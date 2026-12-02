@@ -1,4 +1,3 @@
-
 type aeron_client_registering_resource_t = aeron_client_registering_resource_stct;
 unsafe impl NativeResource for addrinfo {
     type Policy = LocalResource;
@@ -67,27 +66,18 @@ impl Addrinfo<CResource<addrinfo>> {
     ) -> Result<Self, AeronCError> {
         let ai_addr_copy = ai_addr;
         let ai_next_copy = ai_next;
-        let r_constructor = ManagedCResource::<addrinfo>::new(
-            move |ctx_field| {
-                let inst = addrinfo {
-                    ai_flags: ai_flags.into(),
-                    ai_family: ai_family.into(),
-                    ai_socktype: ai_socktype.into(),
-                    ai_protocol: ai_protocol.into(),
-                    ai_addrlen: ai_addrlen.into(),
-                    ai_canonname: ai_canonname.into(),
-                    ai_addr: ai_addr.into(),
-                    ai_next: ai_next.into(),
-                };
-                let inner_ptr: *mut addrinfo = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = addrinfo {
+            ai_flags: ai_flags.into(),
+            ai_family: ai_family.into(),
+            ai_socktype: ai_socktype.into(),
+            ai_protocol: ai_protocol.into(),
+            ai_addrlen: ai_addrlen.into(),
+            ai_canonname: ai_canonname.into(),
+            ai_addr: ai_addr.into(),
+            ai_next: ai_next.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -97,21 +87,11 @@ impl Addrinfo<CResource<addrinfo>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<addrinfo>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!("creating zeroed empty resource on heap {}", stringify!(addrinfo));
-                let inst: addrinfo = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut addrinfo = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!("creating zeroed empty resource on heap {}", stringify!(addrinfo));
+        let value: addrinfo = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -355,6 +335,64 @@ impl<D: std::any::Any + Send + Sync> AcceptDependency<D> for SharedResource {
         ResourceRef::new(value)
     }
 }
+#[doc = " Retain an existing resource allocation without another owner allocation."]
+#[doc = " # Safety"]
+#[doc = " The returned Arc must retain the same ManagedCResource allocation."]
+#[doc(hidden)]
+pub unsafe trait AcceptHandleDependency<T: NativeResource>: ResourcePolicy {
+    fn retain_handle(value: ResourceRef<ManagedCResource<T>>) -> ResourceRef<Self::Erased>;
+}
+unsafe impl<T: NativeResource> AcceptHandleDependency<T> for LocalResource {
+    fn retain_handle(value: ResourceRef<ManagedCResource<T>>) -> ResourceRef<Self::Erased> {
+        value
+    }
+}
+unsafe impl<T: NativeResource> AcceptHandleDependency<T> for SharedResource
+where
+    ManagedCResource<T>: Send + Sync,
+{
+    fn retain_handle(value: ResourceRef<ManagedCResource<T>>) -> ResourceRef<Self::Erased> {
+        value
+    }
+}
+#[doc = " Retain the allocation already owned by a shared handler."]
+#[doc = " # Safety"]
+#[doc = " The returned Arc must retain the same Mutex<D> allocation."]
+#[doc(hidden)]
+pub unsafe trait AcceptSharedHandler<D: 'static>: ResourcePolicy {
+    fn retain_handler(value: std::sync::Arc<std::sync::Mutex<D>>) -> ResourceRef<Self::Erased>;
+}
+unsafe impl<D: 'static> AcceptSharedHandler<D> for LocalResource {
+    fn retain_handler(value: std::sync::Arc<std::sync::Mutex<D>>) -> ResourceRef<Self::Erased> {
+        value
+    }
+}
+unsafe impl<D: Send + 'static> AcceptSharedHandler<D> for SharedResource {
+    fn retain_handler(value: std::sync::Arc<std::sync::Mutex<D>>) -> ResourceRef<Self::Erased> {
+        value
+    }
+}
+fn dependency_resource<T: NativeResource, E: std::any::Any + ?Sized>(
+    value: &ResourceRef<E>,
+    expected: Option<*mut T>,
+) -> Option<ResourceRef<ManagedCResource<T>>> {
+    let type_id = value.as_ref().type_id();
+    if type_id != std::any::TypeId::of::<ManagedCResource<T>>() {
+        if type_id != std::any::TypeId::of::<ResourceRef<ManagedCResource<T>>>() {
+            return None;
+        }
+        let owner = unsafe { &*ResourceRef::as_ptr(value).cast::<ResourceRef<ManagedCResource<T>>>() };
+        return expected
+            .is_none_or(|expected| owner.get() == expected)
+            .then(|| owner.clone());
+    }
+    let pointer = ResourceRef::as_ptr(value).cast::<ManagedCResource<T>>();
+    if expected.is_some_and(|expected| unsafe { (*pointer).get() } != expected) {
+        return None;
+    }
+    let pointer = ResourceRef::into_raw(value.clone()).cast::<ManagedCResource<T>>();
+    Some(unsafe { ResourceRef::from_raw(pointer) })
+}
 pub trait CopyDependencies<From: ResourcePolicy>: ResourcePolicy {
     fn copy(value: ResourceRef<From::Erased>) -> ResourceRef<Self::Erased>;
 }
@@ -414,42 +452,113 @@ mod resource_sealed {
     pub trait Storage {}
     pub trait Handle {}
     pub trait Pointer {}
+    pub trait ValueStorage {}
 }
 #[doc = " Pointer access selected by the generator, independently of ownership policy."]
 #[doc(hidden)]
 pub trait ResourcePointer<T: NativeResource>: resource_sealed::Pointer + Clone {
+    type Value: ResourceValueStorage<T>;
     fn new(owner: &ManagedCResource<T>) -> Self;
     fn get(&self, owner: &ManagedCResource<T>) -> *mut T;
 }
+#[doc = " Storage selected for Rust-owned values. Native allocations need no inline space."]
+#[doc(hidden)]
+pub trait ResourceValueStorage<T: NativeResource>: resource_sealed::ValueStorage + Default {
+    const INLINE: bool;
+    fn as_mut_ptr(&self) -> *mut T;
+    #[doc = " Initialize the storage in place. A panic leaves no owned fields initialized."]
+    #[doc = " # Safety"]
+    #[doc = " `destination` must point to aligned, writable, uninitialized storage for one value."]
+    #[inline]
+    unsafe fn initialize_at(destination: *mut Self) {
+        unsafe { destination.write(Self::default()) };
+    }
+}
+impl resource_sealed::ValueStorage for () {}
+impl<T: NativeResource> ResourceValueStorage<T> for () {
+    const INLINE: bool = false;
+    fn as_mut_ptr(&self) -> *mut T {
+        std::ptr::null_mut()
+    }
+}
+#[doc(hidden)]
+pub struct InlineResourceValue<T: NativeResource, D = ()> {
+    value: std::cell::UnsafeCell<std::mem::MaybeUninit<T>>,
+    _retained: std::cell::UnsafeCell<D>,
+}
+impl<T: NativeResource, D> resource_sealed::ValueStorage for InlineResourceValue<T, D> {}
+impl<T: NativeResource, D: Default> Default for InlineResourceValue<T, D> {
+    fn default() -> Self {
+        Self {
+            value: std::cell::UnsafeCell::new(std::mem::MaybeUninit::uninit()),
+            _retained: std::cell::UnsafeCell::new(D::default()),
+        }
+    }
+}
+impl<T: NativeResource, D: Default> ResourceValueStorage<T> for InlineResourceValue<T, D> {
+    const INLINE: bool = true;
+    #[inline]
+    unsafe fn initialize_at(destination: *mut Self) {
+        let retained = D::default();
+        unsafe { std::ptr::addr_of_mut!((*destination)._retained).write(std::cell::UnsafeCell::new(retained)) };
+    }
+    #[inline(always)]
+    fn as_mut_ptr(&self) -> *mut T {
+        self.value.get().cast()
+    }
+}
+unsafe impl<T: NativeResource<Policy = SharedResource>, D: Send> Send for InlineResourceValue<T, D> {}
+unsafe impl<T: NativeResource<Policy = SharedResource>, D: Send + Sync> Sync for InlineResourceValue<T, D> {}
+#[doc = " Retained data for an owner whose native allocation stays in C."]
+#[doc(hidden)]
+#[derive(Default)]
+pub struct RetainedResourceValue<D>(D);
+impl<D> resource_sealed::ValueStorage for RetainedResourceValue<D> {}
+impl<T: NativeResource, D: Default> ResourceValueStorage<T> for RetainedResourceValue<D> {
+    const INLINE: bool = false;
+    #[inline]
+    fn as_mut_ptr(&self) -> *mut T {
+        std::ptr::null_mut()
+    }
+}
 #[doc = " Native operations can invalidate this allocation, so read shared state."]
 #[doc(hidden)]
-#[derive(Clone)]
-pub struct ReloadPointer;
-impl resource_sealed::Pointer for ReloadPointer {}
-impl<T: NativeResource> ResourcePointer<T> for ReloadPointer {
+pub struct ReloadPointer<V = ()>(std::marker::PhantomData<V>);
+impl<V> Clone for ReloadPointer<V> {
+    fn clone(&self) -> Self {
+        Self(std::marker::PhantomData)
+    }
+}
+impl<V> resource_sealed::Pointer for ReloadPointer<V> {}
+impl<T: NativeResource, V: ResourceValueStorage<T>> ResourcePointer<T> for ReloadPointer<V> {
+    type Value = V;
     #[inline]
     fn new(_: &ManagedCResource<T>) -> Self {
-        Self
+        Self(std::marker::PhantomData)
     }
     #[inline(always)]
     fn get(&self, owner: &ManagedCResource<T>) -> *mut T {
         owner.get()
     }
 }
-#[doc = " Rust owns the boxed value until the last owner drops; its address is stable."]
+#[doc = " Rust keeps the value's allocation alive until the last owner drops."]
 #[doc(hidden)]
-pub struct CachedPointer<T>(std::ptr::NonNull<T>);
-impl<T> Clone for CachedPointer<T> {
+pub struct CachedPointer<T, V = ()>(std::ptr::NonNull<T>, std::marker::PhantomData<V>);
+impl<T, V> Clone for CachedPointer<T, V> {
     #[inline]
     fn clone(&self) -> Self {
-        Self(self.0)
+        Self(self.0, std::marker::PhantomData)
     }
 }
-impl<T> resource_sealed::Pointer for CachedPointer<T> {}
-impl<T: NativeResource> ResourcePointer<T> for CachedPointer<T> {
+impl<T, V> resource_sealed::Pointer for CachedPointer<T, V> {}
+impl<T: NativeResource, V: ResourceValueStorage<T>> ResourcePointer<T> for CachedPointer<T, V> {
+    type Value = V;
     #[inline]
     fn new(owner: &ManagedCResource<T>) -> Self {
-        Self(std::ptr::NonNull::new(owner.get()).expect("cached value requires a native allocation"))
+        Self(
+            std::ptr::NonNull::new(owner.get()).expect("cached value requires a native allocation"),
+            std::marker::PhantomData,
+        )
     }
     #[inline(always)]
     fn get(&self, _: &ManagedCResource<T>) -> *mut T {
@@ -486,7 +595,7 @@ pub(crate) trait ResourceStorageExt<T: NativeResource>: ResourceStorage<T> {
     }
     fn add_handle_dependency<H: ResourceHandleExt>(&self, handle: &H)
     where
-        T::Policy: AcceptDependency<ResourceRef<ManagedCResource<H::Native>>>,
+        T::Policy: AcceptHandleDependency<H::Native>,
     {
         if let Some(owner) = self.as_owned() {
             owner.add_handle_dependency(handle);
@@ -499,9 +608,8 @@ pub(crate) trait ResourceStorageExt<T: NativeResource>: ResourceStorage<T> {
         let owner = self.as_owned()?;
         let dependencies = owner.dependencies.lock().unwrap_or_else(|e| e.into_inner());
         dependencies.iter().find_map(|dependency| {
-            let resource = T::Policy::as_any(dependency.value.as_ref())
-                .downcast_ref::<ResourceRef<ManagedCResource<H::Native>>>()?;
-            (resource.get() == pointer).then(|| H::from_owned(CResource::new(resource.clone())))
+            dependency_resource(&dependency.value, Some(pointer))
+                .map(|resource| H::from_owned(CResource::new(resource)))
         })
     }
     fn copy_dependencies_from<U: NativeResource>(&self, source: &impl ResourceStorage<U>)
@@ -526,6 +634,7 @@ pub(crate) trait ResourceStorageExt<T: NativeResource>: ResourceStorage<T> {
                 .extend(dependencies.into_iter().map(|dep| ResourceDependency {
                     callback: dep.callback,
                     in_use: dep.in_use,
+                    clone_owner: dep.clone_owner,
                     value: <T::Policy as CopyDependencies<U::Policy>>::copy(dep.value),
                 }));
         }
@@ -590,12 +699,51 @@ impl<T: NativeResource> CResource<T> {
     #[inline]
     #[allow(dead_code)]
     pub(crate) fn owned_value(value: T) -> Self {
+        Self::owned_value_with_cleanup(value, None)
+    }
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn native_with_retained(
+        resource: *mut T,
+        cleanup: CleanupBox<T>,
+        retain: impl FnOnce(&mut ManagedCResource<T>),
+    ) -> Self {
+        let allocation = ResourceRef::<ManagedCResource<T>>::new_uninit();
+        let destination = ResourceRef::as_ptr(&allocation)
+            .cast_mut()
+            .cast::<ManagedCResource<T>>();
+        let owner = unsafe {
+            ManagedCResource::initialize_at(destination, resource, Some(cleanup), false);
+            allocation.assume_init()
+        };
+        retain(unsafe { &mut *destination });
+        Self::new(owner)
+    }
+    #[doc = " Native cleanup must leave the struct allocated. For inline storage, it must"]
+    #[doc = " succeed without unwinding or retaining the struct pointer."]
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn owned_value_with_cleanup(value: T, cleanup: Option<CleanupBox<T>>) -> Self {
+        if <<T::Pointer as ResourcePointer<T>>::Value as ResourceValueStorage<T>>::INLINE {
+            let allocation = ResourceRef::<ManagedCResource<T>>::new_uninit();
+            let destination = ResourceRef::as_ptr(&allocation)
+                .cast_mut()
+                .cast::<ManagedCResource<T>>();
+            let owner = unsafe {
+                ManagedCResource::<T>::initialize_at(destination, std::ptr::null_mut(), cleanup, true);
+                allocation.assume_init()
+            };
+            let pointer = owner.inline_value.as_mut_ptr();
+            unsafe { pointer.write(value) };
+            owner.set_resource(pointer);
+            return Self::new(owner);
+        }
         let resource = ManagedCResource::new(
             move |ptr| {
                 unsafe { *ptr = Box::into_raw(Box::new(value)) };
                 0
             },
-            None,
+            cleanup,
             true,
         )
         .unwrap_or_else(|_| unreachable!("Box allocation returned null"));
@@ -866,10 +1014,30 @@ pub struct ManagedCResource<T: NativeResource> {
     frozen: std::sync::atomic::AtomicBool,
     operation: std::sync::atomic::AtomicBool,
     started: std::sync::atomic::AtomicBool,
+    inline_value: <T::Pointer as ResourcePointer<T>>::Value,
+}
+type CloneResourceOwner = unsafe fn(*const (), std::any::TypeId, *mut ()) -> bool;
+unsafe fn clone_dependency_owner<T: NativeResource>(
+    allocation: *const (),
+    requested: std::any::TypeId,
+    destination: *mut (),
+) -> bool {
+    if requested != std::any::TypeId::of::<ResourceRef<ManagedCResource<T>>>() {
+        return false;
+    }
+    let pointer = allocation.cast::<ManagedCResource<T>>();
+    unsafe {
+        ResourceRef::increment_strong_count(pointer);
+        destination
+            .cast::<ResourceRef<ManagedCResource<T>>>()
+            .write(ResourceRef::from_raw(pointer));
+    }
+    true
 }
 struct ResourceDependency<E: ?Sized> {
     callback: Option<&'static str>,
     in_use: Option<fn(&dyn std::any::Any) -> bool>,
+    clone_owner: Option<CloneResourceOwner>,
     value: ResourceRef<E>,
 }
 impl<E: ?Sized> Clone for ResourceDependency<E> {
@@ -877,6 +1045,7 @@ impl<E: ?Sized> Clone for ResourceDependency<E> {
         Self {
             callback: self.callback,
             in_use: self.in_use,
+            clone_owner: self.clone_owner,
             value: self.value.clone(),
         }
     }
@@ -897,19 +1066,39 @@ impl<T: NativeResource> ManagedCResource<T> {
         cleanup_struct: bool,
     ) -> Result<Self, AeronCError> {
         let resource = Self::initialise(init)?;
+        Ok(Self::with_pointer(resource, cleanup, cleanup_struct))
+    }
+    fn with_pointer(resource: *mut T, cleanup: Option<CleanupBox<T>>, cleanup_struct: bool) -> Self {
+        let mut value = std::mem::MaybeUninit::<Self>::uninit();
+        unsafe {
+            Self::initialize_at(value.as_mut_ptr(), resource, cleanup, cleanup_struct);
+            value.assume_init()
+        }
+    }
+    #[inline]
+    unsafe fn initialize_at(
+        destination: *mut Self,
+        resource: *mut T,
+        cleanup: Option<CleanupBox<T>>,
+        cleanup_struct: bool,
+    ) {
         let manual_close_required = cleanup.is_none() && !cleanup_struct;
-        Ok(Self {
-            resource: std::sync::atomic::AtomicPtr::new(resource),
-            cleanup: std::sync::Mutex::new(cleanup),
-            cleanup_struct,
-            manual_close_required,
-            close_already_called: std::sync::atomic::AtomicBool::new(false),
-            resource_released: std::sync::atomic::AtomicBool::new(false),
-            dependencies: std::sync::Mutex::new(Vec::new()),
-            frozen: std::sync::atomic::AtomicBool::new(false),
-            operation: std::sync::atomic::AtomicBool::new(false),
-            started: std::sync::atomic::AtomicBool::new(false),
-        })
+        unsafe {
+            <<T::Pointer as ResourcePointer<T>>::Value as ResourceValueStorage<T>>::initialize_at(
+                std::ptr::addr_of_mut!((*destination).inline_value),
+            );
+            std::ptr::addr_of_mut!((*destination).resource).write(std::sync::atomic::AtomicPtr::new(resource));
+            std::ptr::addr_of_mut!((*destination).cleanup).write(std::sync::Mutex::new(cleanup));
+            std::ptr::addr_of_mut!((*destination).cleanup_struct).write(cleanup_struct);
+            std::ptr::addr_of_mut!((*destination).manual_close_required).write(manual_close_required);
+            std::ptr::addr_of_mut!((*destination).close_already_called)
+                .write(std::sync::atomic::AtomicBool::new(false));
+            std::ptr::addr_of_mut!((*destination).resource_released).write(std::sync::atomic::AtomicBool::new(false));
+            std::ptr::addr_of_mut!((*destination).dependencies).write(std::sync::Mutex::new(Vec::new()));
+            std::ptr::addr_of_mut!((*destination).frozen).write(std::sync::atomic::AtomicBool::new(false));
+            std::ptr::addr_of_mut!((*destination).operation).write(std::sync::atomic::AtomicBool::new(false));
+            std::ptr::addr_of_mut!((*destination).started).write(std::sync::atomic::AtomicBool::new(false));
+        }
     }
     pub(crate) fn initialise(init: impl FnOnce(*mut *mut T) -> i32) -> Result<*mut T, AeronCError> {
         let mut resource = std::ptr::null_mut();
@@ -963,6 +1152,7 @@ impl<T: NativeResource> ManagedCResource<T> {
             .push(ResourceDependency {
                 callback: None,
                 in_use: None,
+                clone_owner: None,
                 value: <T::Policy as AcceptDependency<D>>::retain(dep),
             });
     }
@@ -973,6 +1163,57 @@ impl<T: NativeResource> ManagedCResource<T> {
         T::Policy: AcceptDependency<D>,
     {
         self.replace_callback_dependency_checked(key, callback, None);
+    }
+    fn shared_handler_dependency<D: 'static>(
+        key: Option<&'static str>,
+        handler: SharedHandler<D>,
+    ) -> ResourceDependency<<T::Policy as ResourcePolicy>::Erased>
+    where
+        T::Policy: AcceptSharedHandler<D>,
+    {
+        fn in_use<D: 'static>(value: &dyn std::any::Any) -> bool {
+            SharedCallback::is_in_use(value.downcast_ref::<std::sync::Mutex<D>>().unwrap())
+        }
+        unsafe fn clone_handler<D: 'static>(value: *const (), kind: std::any::TypeId, output: *mut ()) -> bool {
+            if kind != std::any::TypeId::of::<SharedHandler<D>>() {
+                return false;
+            }
+            let pointer = value.cast::<std::sync::Mutex<D>>();
+            unsafe {
+                ResourceRef::increment_strong_count(pointer);
+                output.cast::<SharedHandler<D>>().write(Handler {
+                    inner: ResourceRef::from_raw(pointer),
+                });
+            }
+            true
+        }
+        ResourceDependency {
+            callback: key,
+            in_use: Some(in_use::<D>),
+            clone_owner: Some(clone_handler::<D>),
+            value: <T::Policy as AcceptSharedHandler<D>>::retain_handler(handler.inner),
+        }
+    }
+    pub(crate) fn add_shared_handler_dependency<D: 'static>(&self, handler: SharedHandler<D>)
+    where
+        T::Policy: AcceptSharedHandler<D>,
+    {
+        self.dependencies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Self::shared_handler_dependency(None, handler));
+    }
+    pub(crate) fn replace_shared_handler_dependency<D: 'static>(
+        &self,
+        key: &'static str,
+        handler: Option<SharedHandler<D>>,
+    ) where
+        T::Policy: AcceptSharedHandler<D>,
+    {
+        self.replace_dependency(
+            key,
+            handler.map(|handler| Self::shared_handler_dependency(Some(key), handler)),
+        );
     }
     pub(crate) fn replace_handler_dependency<D: 'static, P: CallbackPolicy>(
         &self,
@@ -998,8 +1239,33 @@ impl<T: NativeResource> ManagedCResource<T> {
         let replacement = callback.map(|callback| ResourceDependency {
             callback: Some(key),
             in_use,
+            clone_owner: None,
             value: <T::Policy as AcceptDependency<D>>::retain(callback),
         });
+        self.replace_dependency(key, replacement);
+    }
+    pub(crate) fn replace_resource_dependency<U: NativeResource>(
+        &self,
+        key: &'static str,
+        resource: ResourceRef<ManagedCResource<U>>,
+    ) where
+        T::Policy: AcceptHandleDependency<U>,
+    {
+        self.replace_dependency(
+            key,
+            Some(ResourceDependency {
+                callback: Some(key),
+                in_use: None,
+                clone_owner: Some(clone_dependency_owner::<U>),
+                value: <T::Policy as AcceptHandleDependency<U>>::retain_handle(resource),
+            }),
+        );
+    }
+    fn replace_dependency(
+        &self,
+        key: &'static str,
+        replacement: Option<ResourceDependency<<T::Policy as ResourcePolicy>::Erased>>,
+    ) {
         let previous = {
             let mut dependencies = self.dependencies.lock().unwrap_or_else(|e| e.into_inner());
             match (
@@ -1023,21 +1289,69 @@ impl<T: NativeResource> ManagedCResource<T> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .find_map(|dep| T::Policy::as_any(dep.value.as_ref()).downcast_ref::<V>().cloned())
+            .find_map(|dep| {
+                if let Some(value) = T::Policy::as_any(dep.value.as_ref()).downcast_ref::<V>() {
+                    return Some(value.clone());
+                }
+                let clone_owner = dep.clone_owner?;
+                let mut value = std::mem::MaybeUninit::<V>::uninit();
+                let copied = unsafe {
+                    clone_owner(
+                        ResourceRef::as_ptr(&dep.value).cast(),
+                        std::any::TypeId::of::<V>(),
+                        value.as_mut_ptr().cast(),
+                    )
+                };
+                copied.then(|| unsafe { value.assume_init() })
+            })
     }
     #[doc = " Retain the owner's storage, not its public wrapper. A local context can"]
     #[doc = " back a shared client without making its configuration API concurrent."]
     pub(crate) fn add_handle_dependency<H: ResourceHandleExt>(&self, handle: &H)
     where
-        T::Policy: AcceptDependency<ResourceRef<ManagedCResource<H::Native>>>,
+        T::Policy: AcceptHandleDependency<H::Native>,
     {
         if let Some(owner) = handle.resource().as_owned() {
-            self.add_dependency(owner.clone());
+            self.dependencies
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(ResourceDependency {
+                    callback: None,
+                    in_use: None,
+                    clone_owner: Some(clone_dependency_owner::<H::Native>),
+                    value: <T::Policy as AcceptHandleDependency<H::Native>>::retain_handle(owner.clone()),
+                });
         }
     }
     pub(crate) fn get_handle_dependency<H: OwnedResourceHandle>(&self) -> Option<H> {
-        self.get_dependency::<ResourceRef<ManagedCResource<H::Native>>>()
+        self.dependencies
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .find_map(|dependency| dependency_resource(&dependency.value, None))
             .map(|owner| H::from_owned(CResource::new(owner)))
+    }
+    pub(crate) fn retain_parent_with_dependencies<U: NativeResource>(
+        &mut self,
+        parent: &ResourceRef<ManagedCResource<U>>,
+    ) where
+        T::Policy: AcceptHandleDependency<U> + CopyDependencies<U::Policy>,
+    {
+        let source = parent.dependencies.lock().unwrap_or_else(|e| e.into_inner());
+        let target = self.dependencies.get_mut().unwrap_or_else(|e| e.into_inner());
+        target.reserve(source.len() + 1);
+        target.push(ResourceDependency {
+            callback: None,
+            in_use: None,
+            clone_owner: Some(clone_dependency_owner::<U>),
+            value: <T::Policy as AcceptHandleDependency<U>>::retain_handle(parent.clone()),
+        });
+        target.extend(source.iter().cloned().map(|dep| ResourceDependency {
+            callback: dep.callback,
+            in_use: dep.in_use,
+            clone_owner: dep.clone_owner,
+            value: <T::Policy as CopyDependencies<U::Policy>>::copy(dep.value),
+        }));
     }
     pub(crate) fn copy_dependencies_from<U: NativeResource>(&self, other: &ManagedCResource<U>)
     where
@@ -1050,6 +1364,7 @@ impl<T: NativeResource> ManagedCResource<T> {
             .extend(copies.into_iter().map(|dep| ResourceDependency {
                 callback: dep.callback,
                 in_use: dep.in_use,
+                clone_owner: dep.clone_owner,
                 value: <T::Policy as CopyDependencies<U::Policy>>::copy(dep.value),
             }));
     }
@@ -1112,6 +1427,11 @@ impl<T: NativeResource> ManagedCResource<T> {
         }
         if let Some(cleanup) = stored.as_mut() {
             let mut resource = self.get();
+            if <<T::Pointer as ResourcePointer<T>>::Value as ResourceValueStorage<T>>::INLINE
+                && resource == self.inline_value.as_mut_ptr()
+            {
+                resource = self.inline_value.as_mut_ptr();
+            }
             if !resource.is_null() {
                 let result = cleanup(&mut resource);
                 if result < 0 {
@@ -1206,7 +1526,13 @@ impl<T: NativeResource> Drop for ManagedCResource<T> {
         }
         if self.cleanup_struct && !self.get().is_null() {
             unsafe {
-                drop(Box::from_raw(self.get()));
+                if <<T::Pointer as ResourcePointer<T>>::Value as ResourceValueStorage<T>>::INLINE
+                    && self.get() == self.inline_value.as_mut_ptr()
+                {
+                    std::ptr::drop_in_place(self.inline_value.as_mut_ptr());
+                } else {
+                    drop(Box::from_raw(self.get()));
+                }
             }
             self.set_resource(std::ptr::null_mut());
         }
@@ -1846,6 +2172,14 @@ pub enum Media {
     Udp,
 }
 impl Media {
+    #[doc = " The native URI value without an allocation."]
+    #[inline]
+    pub const fn as_c_str(&self) -> &'static std::ffi::CStr {
+        match self {
+            Media::Ipc => c"ipc",
+            Media::Udp => c"udp",
+        }
+    }
     pub const fn as_str(&self) -> &'static str {
         match self {
             Media::Ipc => "ipc",
@@ -1863,6 +2197,15 @@ pub enum ControlMode {
     Response,
 }
 impl ControlMode {
+    #[doc = " The native URI value without an allocation."]
+    #[inline]
+    pub const fn as_c_str(&self) -> &'static std::ffi::CStr {
+        match self {
+            ControlMode::Manual => c"manual",
+            ControlMode::Dynamic => c"dynamic",
+            ControlMode::Response => c"response",
+        }
+    }
     pub const fn as_str(&self) -> &'static str {
         match self {
             ControlMode::Manual => "manual",
@@ -2001,6 +2344,52 @@ pub(crate) mod test_alloc {
             diff
         );
         drop(lock)
+    }
+}
+#[allow(dead_code)]
+#[inline]
+unsafe fn copy_native_text(source: *const std::os::raw::c_char, destination: &mut String) {
+    let length = if source.is_null() {
+        0
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(source) }.to_str().unwrap_or("").len()
+    };
+    if length == 0 {
+        destination.clear();
+        return;
+    }
+    let offset = source.addr().wrapping_sub(destination.as_ptr().addr());
+    let overlaps = offset < destination.capacity();
+    let bytes = unsafe { destination.as_mut_vec() };
+    bytes.clear();
+    bytes.reserve(length);
+    let output = bytes.as_mut_ptr();
+    unsafe {
+        let source = if overlaps { output.add(offset) } else { source.cast() };
+        std::ptr::copy(source, output, length);
+        bytes.set_len(length);
+    }
+}
+#[cfg(test)]
+mod native_text_tests {
+    use super::copy_native_text;
+    #[test]
+    fn copies_overlapping_native_text_and_clears_null_or_invalid_text() {
+        for offset in [0, 2] {
+            let mut text = String::from("abcdefgh\0");
+            let pointer = text.as_ptr();
+            unsafe { copy_native_text(pointer.add(offset).cast(), &mut text) };
+            assert_eq!(text, if offset == 0 { "abcdefgh" } else { "cdefgh" });
+            assert_eq!(text.as_ptr(), pointer);
+        }
+        let mut text = String::from("stale");
+        unsafe {
+            copy_native_text(std::ptr::null(), &mut text);
+            assert!(text.is_empty());
+            copy_native_text(c"invalid".as_ptr(), &mut text);
+            copy_native_text(c"\xff".as_ptr(), &mut text);
+        }
+        assert!(text.is_empty());
     }
 }
 #[doc = " `format!` for C strings: builds the formatted [`String`] and converts it to a"]
@@ -2244,12 +2633,12 @@ mod callback_slot_tests {
     }
     #[test]
     fn callback_slot_supports_mutable_callbacks() {
-        let delegate: CallbackSlot<Mutex<Box<dyn FnMut(u32) -> u32 + Send>>> = CallbackSlot::new();
+        let delegate: CallbackSlot<Mutex<dyn FnMut(u32) -> u32 + Send>> = CallbackSlot::new();
         let mut total = 0;
-        delegate.set(Arc::new(Mutex::new(Box::new(move |value| {
+        delegate.set(Arc::new(Mutex::new(move |value| {
             total += value;
             total
-        }))));
+        })));
         assert_eq!(delegate.with(|callback| callback.lock().unwrap()(2)), Some(2));
         assert_eq!(delegate.with(|callback| callback.lock().unwrap()(3)), Some(5));
     }
@@ -2675,6 +3064,438 @@ mod typed_storage_tests {
         assert_eq!(unsafe { *moved.as_ref().get() }, 32);
     }
 }
+#[cfg(test)]
+mod coallocated_storage_tests {
+    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    #[repr(align(64))]
+    struct Value {
+        drops: Arc<AtomicUsize>,
+        number: usize,
+    }
+    unsafe impl NativeResource for Value {
+        type Policy = SharedResource;
+        type Pointer = CachedPointer<Self, InlineResourceValue<Self>>;
+    }
+    impl Drop for Value {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    #[test]
+    fn value_stays_inside_its_owner_through_moves_clones_and_thread_drop() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let value = CResource::owned_value(Value {
+            drops: drops.clone(),
+            number: 7,
+        });
+        let pointer = value.get();
+        let start = Arc::as_ptr(&value.0) as usize;
+        assert!((pointer as usize) >= start);
+        assert!(
+            (pointer as usize) + std::mem::size_of::<Value>() <= start + std::mem::size_of::<ManagedCResource<Value>>()
+        );
+        assert_eq!(pointer as usize % std::mem::align_of::<Value>(), 0);
+        let copy = Box::new(value.clone());
+        drop(value);
+        assert_eq!(copy.get(), pointer);
+        unsafe { (*pointer).number = 42 };
+        assert_eq!(unsafe { (*copy.get()).number }, 42);
+        let owner = copy.0.clone();
+        drop(copy);
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        std::thread::spawn(move || drop(owner)).join().unwrap();
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+    }
+    struct Empty;
+    unsafe impl NativeResource for Empty {
+        type Policy = LocalResource;
+        type Pointer = CachedPointer<Self, InlineResourceValue<Self>>;
+    }
+    thread_local! { static EMPTY_DROPS : std :: cell :: Cell < usize > = const { std :: cell :: Cell :: new (0) } ; }
+    impl Drop for Empty {
+        fn drop(&mut self) {
+            EMPTY_DROPS.set(EMPTY_DROPS.get() + 1);
+        }
+    }
+    struct ReloadedValue(std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>);
+    struct RetainedValue(std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>);
+    unsafe impl NativeResource for ReloadedValue {
+        type Policy = LocalResource;
+        type Pointer = ReloadPointer<InlineResourceValue<Self, Option<RetainedValue>>>;
+    }
+    impl Drop for ReloadedValue {
+        fn drop(&mut self) {
+            self.0.borrow_mut().push("native");
+        }
+    }
+    impl Drop for RetainedValue {
+        fn drop(&mut self) {
+            self.0.borrow_mut().push("retained");
+        }
+    }
+    #[test]
+    fn inline_retained_data_outlives_native_drop_and_reloaded_clones_observe_owner_state() {
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let value = CResource::owned_value(ReloadedValue(events.clone()));
+        let pointer = value.get();
+        unsafe {
+            *value.0.inline_value._retained.get() = Some(RetainedValue(events.clone()));
+        }
+        let copy = Box::new(value.clone());
+        value.0.set_resource(std::ptr::null_mut());
+        assert!(value.get().is_null());
+        assert!(copy.get().is_null());
+        value.0.set_resource(pointer);
+        drop(value);
+        assert!(events.borrow().is_empty());
+        assert_eq!(copy.get(), pointer);
+        drop(copy);
+        assert_eq!(&*events.borrow(), &["native", "retained"]);
+    }
+    #[test]
+    fn inline_cleanup_runs_before_value_drop_and_only_once() {
+        for explicit_close in [false, true] {
+            let drops = Arc::new(AtomicUsize::new(0));
+            let cleanups = Arc::new(AtomicUsize::new(0));
+            let called = cleanups.clone();
+            let resource = CResource::owned_value_with_cleanup(
+                Value {
+                    drops: drops.clone(),
+                    number: 17,
+                },
+                Some(Box::new(move |pointer| {
+                    let value = unsafe { &mut **pointer };
+                    assert_eq!(value.number, 17);
+                    assert_eq!(value.drops.load(Ordering::Relaxed), 0);
+                    value.number = 31;
+                    called.fetch_add(1, Ordering::Relaxed);
+                    0
+                })),
+            );
+            let pointer = resource.get();
+            let remaining = Box::new(resource.clone());
+            drop(resource);
+            assert_eq!(remaining.get(), pointer);
+            assert_eq!(cleanups.load(Ordering::Relaxed), 0);
+            if explicit_close {
+                assert!(remaining.close_resource().is_ok());
+                assert_eq!(cleanups.load(Ordering::Relaxed), 1);
+                assert_eq!(drops.load(Ordering::Relaxed), 0);
+            }
+            drop(remaining);
+            assert_eq!(cleanups.load(Ordering::Relaxed), 1);
+            assert_eq!(drops.load(Ordering::Relaxed), 1);
+        }
+    }
+    #[test]
+    fn retained_default_panic_drops_native_value_and_cleanup_capture() {
+        struct Panics;
+        impl Default for Panics {
+            fn default() -> Self {
+                panic!("retained default");
+            }
+        }
+        struct Tracked(std::rc::Rc<std::cell::Cell<usize>>);
+        impl Drop for Tracked {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        unsafe impl NativeResource for Tracked {
+            type Policy = LocalResource;
+            type Pointer = ReloadPointer<InlineResourceValue<Self, Panics>>;
+        }
+        let drops = std::rc::Rc::new(std::cell::Cell::new(0));
+        let captured = std::rc::Rc::new(());
+        let weak = std::rc::Rc::downgrade(&captured);
+        let value = Tracked(drops.clone());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            CResource::owned_value_with_cleanup(
+                value,
+                Some(Box::new(move |_| {
+                    let _ = &captured;
+                    0
+                })),
+            )
+        }));
+        assert!(result.is_err());
+        assert_eq!(drops.get(), 1);
+        assert!(weak.upgrade().is_none());
+    }
+    #[test]
+    fn zero_sized_values_drop_once_and_native_handles_reserve_no_inline_bytes() {
+        EMPTY_DROPS.set(0);
+        let value = CResource::owned_value(Empty);
+        assert!(!value.get().is_null());
+        let copy = value.clone();
+        drop(value);
+        assert_eq!(EMPTY_DROPS.get(), 0);
+        drop(copy);
+        assert_eq!(EMPTY_DROPS.get(), 1);
+        assert_eq!(std::mem::size_of::<<ReloadPointer as ResourcePointer<i32>>::Value>(), 0);
+    }
+}
+#[cfg(test)]
+mod direct_dependency_tests {
+    use super::*;
+    use std::sync::Arc;
+    #[test]
+    fn shared_handler_dependencies_preserve_identity_and_release_after_unlock() {
+        struct State {
+            target: std::sync::Weak<ManagedCResource<u8>>,
+            drops: std::rc::Rc<std::cell::Cell<usize>>,
+        }
+        impl Drop for State {
+            fn drop(&mut self) {
+                if let Some(target) = self.target.upgrade() {
+                    assert!(target.dependencies.try_lock().is_ok());
+                }
+                self.drops.set(self.drops.get() + 1);
+            }
+        }
+        let target = Arc::new(ManagedCResource::<u8>::with_pointer(std::ptr::null_mut(), None, false));
+        let storage = CResource::new(target.clone());
+        let drops = std::rc::Rc::new(std::cell::Cell::new(0));
+        for index in 0..3 {
+            let handler = SharedHandler::new_shared(State {
+                target: Arc::downgrade(&target),
+                drops: drops.clone(),
+            });
+            target.replace_shared_handler_dependency("handler", Some(handler.clone()));
+            let copy = target.get_dependency::<SharedHandler<State>>().unwrap();
+            assert!(Arc::ptr_eq(&copy.inner, &handler.inner));
+            assert!(target.get_dependency::<SharedHandler<usize>>().is_none());
+            assert_eq!(target.dependency_len(), 1);
+            let guard = copy.lock();
+            assert!(storage.check_callback_replacement("handler").is_err());
+            drop(guard);
+            assert!(storage.check_callback_replacement("handler").is_ok());
+            drop(copy);
+            drop(handler);
+            assert_eq!(drops.get(), index);
+        }
+        target.replace_shared_handler_dependency::<State>("handler", None);
+        assert_eq!(drops.get(), 3);
+        assert_eq!(target.dependency_len(), 0);
+    }
+    #[test]
+    fn a_fresh_owner_retains_its_parent_and_the_callback_snapshot() {
+        let parent = Arc::new(ManagedCResource::<u8>::with_pointer(std::ptr::null_mut(), None, false));
+        let capture = std::rc::Rc::new(());
+        let weak = std::rc::Rc::downgrade(&capture);
+        let handler = SharedHandler::new_shared(capture);
+        let handler_pointer = Arc::as_ptr(&handler.inner);
+        parent.replace_shared_handler_dependency("handler", Some(handler));
+        let mut target = ManagedCResource::<i32>::with_pointer(std::ptr::null_mut(), None, false);
+        target.retain_parent_with_dependencies(&parent);
+        assert_eq!(target.dependency_len(), 2);
+        let retained = target.get_dependency::<ResourceRef<ManagedCResource<u8>>>().unwrap();
+        assert!(Arc::ptr_eq(&retained, &parent));
+        drop(retained);
+        parent.replace_shared_handler_dependency::<std::rc::Rc<()>>("handler", None);
+        let snapshot = target.get_dependency::<SharedHandler<std::rc::Rc<()>>>().unwrap();
+        assert_eq!(Arc::as_ptr(&snapshot.inner), handler_pointer);
+        let storage = CResource::new(Arc::new(target));
+        let guard = snapshot.lock();
+        assert!(storage.check_callback_replacement("handler").is_err());
+        drop(guard);
+        drop(snapshot);
+        drop(parent);
+        assert!(weak.upgrade().is_some());
+        drop(storage);
+        assert!(weak.upgrade().is_none());
+    }
+    #[test]
+    fn shared_owners_can_release_retained_handlers_on_another_thread() {
+        struct SharedValue;
+        unsafe impl NativeResource for SharedValue {
+            type Policy = SharedResource;
+            type Pointer = ReloadPointer;
+        }
+        let target = ManagedCResource::<SharedValue>::with_pointer(std::ptr::null_mut(), None, false);
+        let capture = Arc::new(());
+        let weak = Arc::downgrade(&capture);
+        let handler = SharedHandler::new_shared(capture);
+        target.add_shared_handler_dependency(handler.clone());
+        drop(handler);
+        assert!(weak.upgrade().is_some());
+        std::thread::spawn(move || drop(target)).join().unwrap();
+        assert!(weak.upgrade().is_none());
+    }
+    #[test]
+    fn replacing_resource_dependencies_releases_the_previous_owner_after_unlock() {
+        let target = Arc::new(ManagedCResource::<u8>::with_pointer(std::ptr::null_mut(), None, false));
+        let dropped = std::rc::Rc::new(std::cell::Cell::new(0));
+        for value in 1..=3 {
+            let weak_target = Arc::downgrade(&target);
+            let observed = dropped.clone();
+            let parent = Arc::new(ManagedCResource::<i32>::with_pointer(
+                Box::into_raw(Box::new(value)),
+                Some(Box::new(move |pointer| {
+                    if let Some(target) = weak_target.upgrade() {
+                        assert!(target.dependencies.try_lock().is_ok());
+                    }
+                    observed.set(observed.get() + 1);
+                    unsafe { drop(Box::from_raw(*pointer)) };
+                    0
+                })),
+                false,
+            ));
+            let pointer = parent.get();
+            target.replace_resource_dependency("parent", parent.clone());
+            let recovered = target.get_dependency::<ResourceRef<ManagedCResource<i32>>>().unwrap();
+            assert!(Arc::ptr_eq(&recovered, &parent));
+            assert_eq!(recovered.get(), pointer);
+            assert_eq!(target.dependency_len(), 1);
+            drop(recovered);
+            drop(parent);
+            assert_eq!(dropped.get(), value - 1);
+        }
+        drop(target);
+        assert_eq!(dropped.get(), 3);
+    }
+    #[test]
+    fn generic_dependencies_and_callback_slots_still_return_their_parent() {
+        let pointer = Box::into_raw(Box::new(19i32));
+        let owner = Arc::new(ManagedCResource::with_pointer(pointer, None, true));
+        let weak = Arc::downgrade(&owner);
+        let erased = <LocalResource as AcceptDependency<ResourceRef<ManagedCResource<i32>>>>::retain(owner.clone());
+        assert!(dependency_resource::<u8, _>(&erased, None).is_none());
+        assert!(dependency_resource::<i32, _>(&erased, Some(std::ptr::null_mut())).is_none());
+        let recovered = dependency_resource(&erased, Some(pointer)).unwrap();
+        assert!(Arc::ptr_eq(&owner, &recovered));
+        let child = ManagedCResource::<u8>::with_pointer(std::ptr::null_mut(), None, false);
+        child.replace_callback_dependency("parent", Some(owner.clone()));
+        let from_slot = child.get_dependency::<ResourceRef<ManagedCResource<i32>>>().unwrap();
+        assert!(Arc::ptr_eq(&owner, &from_slot));
+        drop(owner);
+        drop(erased);
+        drop(child);
+        drop(recovered);
+        assert_eq!(Arc::strong_count(&from_slot), 1);
+        assert_eq!(unsafe { *from_slot.get() }, 19);
+        drop(from_slot);
+        assert!(weak.upgrade().is_none());
+    }
+    #[test]
+    fn a_direct_dependency_preserves_the_original_arc_and_checked_type() {
+        let pointer = Box::into_raw(Box::new(17i32));
+        let owner = Arc::new(ManagedCResource::with_pointer(pointer, None, true));
+        let weak = Arc::downgrade(&owner);
+        let erased = <LocalResource as AcceptHandleDependency<i32>>::retain_handle(owner.clone());
+        assert_eq!(Arc::strong_count(&owner), 2);
+        assert!(dependency_resource::<u8, _>(&erased, None).is_none());
+        assert!(dependency_resource::<i32, _>(&erased, Some(std::ptr::null_mut())).is_none());
+        assert_eq!(Arc::strong_count(&owner), 2);
+        let child = ManagedCResource::<u8>::with_pointer(std::ptr::null_mut(), None, false);
+        child.dependencies.lock().unwrap().push(ResourceDependency {
+            callback: None,
+            in_use: None,
+            clone_owner: Some(clone_dependency_owner::<i32>),
+            value: erased.clone(),
+        });
+        assert!(child.get_dependency::<ResourceRef<ManagedCResource<u8>>>().is_none());
+        let public_copy = child.get_dependency::<ResourceRef<ManagedCResource<i32>>>().unwrap();
+        assert!(Arc::ptr_eq(&owner, &public_copy));
+        drop(public_copy);
+        drop(child);
+        let recovered = dependency_resource(&erased, Some(pointer)).unwrap();
+        assert!(Arc::ptr_eq(&owner, &recovered));
+        drop(owner);
+        drop(erased);
+        assert_eq!(Arc::strong_count(&recovered), 1);
+        assert_eq!(unsafe { *recovered.get() }, 17);
+        drop(recovered);
+        assert!(weak.upgrade().is_none());
+    }
+    #[test]
+    fn retained_native_data_drops_after_cleanup_even_when_retention_panics() {
+        struct Parent(std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>);
+        impl Drop for Parent {
+            fn drop(&mut self) {
+                self.0.borrow_mut().push("parent");
+            }
+        }
+        struct Native;
+        unsafe impl NativeResource for Native {
+            type Policy = LocalResource;
+            type Pointer = ReloadPointer<RetainedResourceValue<Option<Parent>>>;
+        }
+        for panic in [false, true] {
+            let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let native_events = events.clone();
+            let parent = Parent(events.clone());
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let value = CResource::native_with_retained(
+                    Box::into_raw(Box::new(Native)),
+                    Box::new(move |pointer| {
+                        native_events.borrow_mut().push("native");
+                        unsafe {
+                            drop(Box::from_raw(*pointer));
+                        }
+                        0
+                    }),
+                    |owner| {
+                        owner.inline_value.0 = Some(parent);
+                        if panic {
+                            panic!("retention failed");
+                        }
+                    },
+                );
+                let remaining = value.clone();
+                drop(value);
+                assert!(events.borrow().is_empty());
+                drop(remaining);
+            }));
+            assert_eq!(result.is_err(), panic);
+            assert_eq!(&*events.borrow(), &["native", "parent"]);
+        }
+    }
+    #[test]
+    fn copied_shared_dependencies_keep_the_same_parent_until_the_last_drop() {
+        struct SharedValue;
+        unsafe impl NativeResource for SharedValue {
+            type Policy = SharedResource;
+            type Pointer = ReloadPointer;
+        }
+        let owner = Arc::new(ManagedCResource::<SharedValue>::with_pointer(
+            Box::into_raw(Box::new(SharedValue)),
+            None,
+            true,
+        ));
+        let weak = Arc::downgrade(&owner);
+        let shared = <SharedResource as AcceptHandleDependency<SharedValue>>::retain_handle(owner.clone());
+        let local = <LocalResource as CopyDependencies<SharedResource>>::copy(shared.clone());
+        let source = ManagedCResource::<SharedValue>::with_pointer(std::ptr::null_mut(), None, false);
+        source.dependencies.lock().unwrap().push(ResourceDependency {
+            callback: None,
+            in_use: None,
+            clone_owner: Some(clone_dependency_owner::<SharedValue>),
+            value: shared.clone(),
+        });
+        let target = ManagedCResource::<i32>::with_pointer(std::ptr::null_mut(), None, false);
+        target.copy_dependencies_from(&source);
+        let copy = target
+            .get_dependency::<ResourceRef<ManagedCResource<SharedValue>>>()
+            .unwrap();
+        assert!(Arc::ptr_eq(&copy, &owner));
+        drop(copy);
+        drop(source);
+        drop(target);
+        let recovered = dependency_resource::<SharedValue, _>(&local, None).unwrap();
+        assert!(Arc::ptr_eq(&owner, &recovered));
+        drop(owner);
+        drop(shared);
+        drop(local);
+        assert_eq!(Arc::strong_count(&recovered), 1);
+        std::thread::spawn(move || drop(recovered)).join().unwrap();
+        assert!(weak.upgrade().is_none());
+    }
+}
 unsafe impl NativeResource for aeron_agent_runner_t {
     type Policy = LocalResource;
     type Pointer = ReloadPointer;
@@ -2743,30 +3564,21 @@ impl AeronAgentRunner<CResource<aeron_agent_runner_t>> {
         running: bool,
         state: u8,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_agent_runner_t>::new(
-            move |ctx_field| {
-                let inst = aeron_agent_runner_t {
-                    role_name: role_name.as_ptr(),
-                    agent_state: agent_state.into(),
-                    idle_strategy_state: idle_strategy_state.into(),
-                    on_start_state: on_start_state.into(),
-                    on_start: on_start.into(),
-                    do_work: do_work.into(),
-                    on_close: on_close.into(),
-                    idle_strategy: idle_strategy.into(),
-                    thread: thread.into(),
-                    running: running.into(),
-                    state: state.into(),
-                };
-                let inner_ptr: *mut aeron_agent_runner_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_agent_runner_t {
+            role_name: role_name.as_ptr(),
+            agent_state: agent_state.into(),
+            idle_strategy_state: idle_strategy_state.into(),
+            on_start_state: on_start_state.into(),
+            on_start: on_start.into(),
+            do_work: do_work.into(),
+            on_close: on_close.into(),
+            idle_strategy: idle_strategy.into(),
+            thread: thread.into(),
+            running: running.into(),
+            state: state.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -2776,24 +3588,14 @@ impl AeronAgentRunner<CResource<aeron_agent_runner_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_agent_runner_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_agent_runner_t)
-                );
-                let inst: aeron_agent_runner_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_agent_runner_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_agent_runner_t)
+        );
+        let value: aeron_agent_runner_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -3204,46 +4006,27 @@ impl<S: ResourceStorage<aeron_archive_recording_position_key_layout_t>> core::fm
 impl AeronArchiveRecordingPositionKeyLayout<CResource<aeron_archive_recording_position_key_layout_t>> {
     #[inline]
     pub fn new(recording_id: i64, session_id: i32, source_identity_length: i32) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_archive_recording_position_key_layout_t>::new(
-            move |ctx_field| {
-                let inst = aeron_archive_recording_position_key_layout_t {
-                    recording_id: recording_id.into(),
-                    session_id: session_id.into(),
-                    source_identity_length: source_identity_length.into(),
-                };
-                let inner_ptr: *mut aeron_archive_recording_position_key_layout_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_archive_recording_position_key_layout_t {
+            recording_id: recording_id.into(),
+            session_id: session_id.into(),
+            source_identity_length: source_identity_length.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_archive_recording_position_key_layout_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_archive_recording_position_key_layout_t)
-                );
-                let inst: aeron_archive_recording_position_key_layout_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_archive_recording_position_key_layout_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_archive_recording_position_key_layout_t)
+        );
+        let value: aeron_archive_recording_position_key_layout_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -3452,24 +4235,14 @@ impl AeronAsyncAddCounter<CResource<aeron_async_add_counter_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_async_add_counter_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_async_add_counter_t)
-                );
-                let inst: aeron_async_add_counter_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_async_add_counter_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_async_add_counter_t)
+        );
+        let value: aeron_async_add_counter_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -3871,24 +4644,14 @@ impl AeronAsyncAddExclusivePublication<CResource<aeron_async_add_exclusive_publi
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_async_add_exclusive_publication_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_async_add_exclusive_publication_t)
-                );
-                let inst: aeron_async_add_exclusive_publication_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_async_add_exclusive_publication_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_async_add_exclusive_publication_t)
+        );
+        let value: aeron_async_add_exclusive_publication_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -4290,24 +5053,14 @@ impl AeronAsyncAddPublication<CResource<aeron_async_add_publication_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_async_add_publication_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_async_add_publication_t)
-                );
-                let inst: aeron_async_add_publication_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_async_add_publication_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_async_add_publication_t)
+        );
+        let value: aeron_async_add_publication_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -4694,24 +5447,14 @@ impl AeronAsyncAddSubscription<CResource<aeron_async_add_subscription_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_async_add_subscription_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_async_add_subscription_t)
-                );
-                let inst: aeron_async_add_subscription_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_async_add_subscription_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_async_add_subscription_t)
+        );
+        let value: aeron_async_add_subscription_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -5186,24 +5929,14 @@ impl AeronAsyncDestinationById<CResource<aeron_async_destination_by_id_t>> {
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_async_destination_by_id_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_async_destination_by_id_t)
-                );
-                let inst: aeron_async_destination_by_id_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_async_destination_by_id_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_async_destination_by_id_t)
+        );
+        let value: aeron_async_destination_by_id_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -5930,24 +6663,14 @@ impl AeronAsyncGetNextAvailableSessionId<CResource<aeron_async_get_next_availabl
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_async_get_next_available_session_id_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_async_get_next_available_session_id_t)
-                );
-                let inst: aeron_async_get_next_available_session_id_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_async_get_next_available_session_id_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_async_get_next_available_session_id_t)
+        );
+        let value: aeron_async_get_next_available_session_id_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -6120,24 +6843,14 @@ impl AeronAtomicCounter<CResource<aeron_atomic_counter_t>> {
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_atomic_counter_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_atomic_counter_t)
-                );
-                let inst: aeron_atomic_counter_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_atomic_counter_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_atomic_counter_t)
+        );
+        let value: aeron_atomic_counter_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -6298,47 +7011,28 @@ impl AeronBroadcastDescriptor<CResource<aeron_broadcast_descriptor_t>> {
         latest_counter: i64,
         pad: [u8; 104usize],
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_broadcast_descriptor_t>::new(
-            move |ctx_field| {
-                let inst = aeron_broadcast_descriptor_t {
-                    tail_intent_counter: tail_intent_counter.into(),
-                    tail_counter: tail_counter.into(),
-                    latest_counter: latest_counter.into(),
-                    pad: pad.into(),
-                };
-                let inner_ptr: *mut aeron_broadcast_descriptor_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_broadcast_descriptor_t {
+            tail_intent_counter: tail_intent_counter.into(),
+            tail_counter: tail_counter.into(),
+            latest_counter: latest_counter.into(),
+            pad: pad.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_broadcast_descriptor_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_broadcast_descriptor_t)
-                );
-                let inst: aeron_broadcast_descriptor_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_broadcast_descriptor_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_broadcast_descriptor_t)
+        );
+        let value: aeron_broadcast_descriptor_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -6553,45 +7247,26 @@ impl<S: ResourceStorage<aeron_broadcast_record_descriptor_t>> core::fmt::Debug f
 impl AeronBroadcastRecordDescriptor<CResource<aeron_broadcast_record_descriptor_t>> {
     #[inline]
     pub fn new(length: i32, msg_type_id: i32) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_broadcast_record_descriptor_t>::new(
-            move |ctx_field| {
-                let inst = aeron_broadcast_record_descriptor_t {
-                    length: length.into(),
-                    msg_type_id: msg_type_id.into(),
-                };
-                let inner_ptr: *mut aeron_broadcast_record_descriptor_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_broadcast_record_descriptor_t {
+            length: length.into(),
+            msg_type_id: msg_type_id.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_broadcast_record_descriptor_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_broadcast_record_descriptor_t)
-                );
-                let inst: aeron_broadcast_record_descriptor_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_broadcast_record_descriptor_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_broadcast_record_descriptor_t)
+        );
+        let value: aeron_broadcast_record_descriptor_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -6800,23 +7475,14 @@ impl AeronBroadcastTransmitter<CResource<aeron_broadcast_transmitter_t>> {
         max_message_length: usize,
     ) -> Result<Self, AeronCError> {
         let descriptor_copy = descriptor;
-        let r_constructor = ManagedCResource::<aeron_broadcast_transmitter_t>::new(
-            move |ctx_field| {
-                let inst = aeron_broadcast_transmitter_t {
-                    buffer: buffer.into(),
-                    descriptor: descriptor.into(),
-                    capacity: capacity.into(),
-                    max_message_length: max_message_length.into(),
-                };
-                let inner_ptr: *mut aeron_broadcast_transmitter_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_broadcast_transmitter_t {
+            buffer: buffer.into(),
+            descriptor: descriptor.into(),
+            capacity: capacity.into(),
+            max_message_length: max_message_length.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -6826,24 +7492,14 @@ impl AeronBroadcastTransmitter<CResource<aeron_broadcast_transmitter_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_broadcast_transmitter_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_broadcast_transmitter_t)
-                );
-                let inst: aeron_broadcast_transmitter_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_broadcast_transmitter_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_broadcast_transmitter_t)
+        );
+        let value: aeron_broadcast_transmitter_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -7074,7 +7730,7 @@ mod aeron_broadcast_transmitter_t_allocation_tests {
 }
 unsafe impl NativeResource for aeron_buffer_claim_t {
     type Policy = LocalResource;
-    type Pointer = CachedPointer<Self>;
+    type Pointer = CachedPointer<Self, InlineResourceValue<Self>>;
 }
 #[doc = "Structure used to hold information for a try_claim function call."]
 #[derive(Clone)]
@@ -7128,46 +7784,27 @@ impl AeronBufferClaim<CResource<aeron_buffer_claim_t>> {
     #[doc = r" # Safety"]
     #[doc = r" Pointer fields must refer to valid storage for every use of this struct."]
     pub unsafe fn new(frame_header: *mut u8, data: &mut [u8]) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_buffer_claim_t>::new(
-            move |ctx_field| {
-                let inst = aeron_buffer_claim_t {
-                    frame_header: frame_header.into(),
-                    data: data.as_ptr() as *mut _,
-                    length: data.len() as _,
-                };
-                let inner_ptr: *mut aeron_buffer_claim_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_buffer_claim_t {
+            frame_header: frame_header.into(),
+            data: data.as_ptr() as *mut _,
+            length: data.len() as _,
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_buffer_claim_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_buffer_claim_t)
-                );
-                let inst: aeron_buffer_claim_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_buffer_claim_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_buffer_claim_t)
+        );
+        let value: aeron_buffer_claim_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -7424,45 +8061,26 @@ impl<S: ResourceStorage<aeron_channel_endpoint_status_key_layout_t>> core::fmt::
 impl AeronChannelEndpointStatusKeyLayout<CResource<aeron_channel_endpoint_status_key_layout_t>> {
     #[inline]
     pub fn new(channel_length: i32, channel: [::std::os::raw::c_char; 108usize]) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_channel_endpoint_status_key_layout_t>::new(
-            move |ctx_field| {
-                let inst = aeron_channel_endpoint_status_key_layout_t {
-                    channel_length: channel_length.into(),
-                    channel: channel.into(),
-                };
-                let inner_ptr: *mut aeron_channel_endpoint_status_key_layout_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_channel_endpoint_status_key_layout_t {
+            channel_length: channel_length.into(),
+            channel: channel.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_channel_endpoint_status_key_layout_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_channel_endpoint_status_key_layout_t)
-                );
-                let inst: aeron_channel_endpoint_status_key_layout_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_channel_endpoint_status_key_layout_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_channel_endpoint_status_key_layout_t)
+        );
+        let value: aeron_channel_endpoint_status_key_layout_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -7665,24 +8283,14 @@ impl AeronClientRegisteringResource<CResource<aeron_client_registering_resource_
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_client_registering_resource_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_client_registering_resource_t)
-                );
-                let inst: aeron_client_registering_resource_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_client_registering_resource_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_client_registering_resource_t)
+        );
+        let value: aeron_client_registering_resource_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -7837,26 +8445,17 @@ impl AeronClient<CResource<aeron_client_t>> {
         publication_links: aeron_client_stct_publication_link_stct,
         counter_links: aeron_client_stct_counter_link_stct,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_client_t>::new(
-            move |ctx_field| {
-                let inst = aeron_client_t {
-                    reached_end_of_life: reached_end_of_life.into(),
-                    closed_by_command: closed_by_command.into(),
-                    client_id: client_id.into(),
-                    client_liveness_timeout_ms: client_liveness_timeout_ms.into(),
-                    heartbeat_timestamp: heartbeat_timestamp.into(),
-                    publication_links: publication_links.into(),
-                    counter_links: counter_links.into(),
-                };
-                let inner_ptr: *mut aeron_client_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_client_t {
+            reached_end_of_life: reached_end_of_life.into(),
+            closed_by_command: closed_by_command.into(),
+            client_id: client_id.into(),
+            client_liveness_timeout_ms: client_liveness_timeout_ms.into(),
+            heartbeat_timestamp: heartbeat_timestamp.into(),
+            publication_links: publication_links.into(),
+            counter_links: counter_links.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -7866,21 +8465,11 @@ impl AeronClient<CResource<aeron_client_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_client_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!("creating zeroed empty resource on heap {}", stringify!(aeron_client_t));
-                let inst: aeron_client_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_client_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!("creating zeroed empty resource on heap {}", stringify!(aeron_client_t));
+        let value: aeron_client_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -8108,44 +8697,25 @@ impl<S: ResourceStorage<aeron_client_timeout_t>> core::fmt::Debug for AeronClien
 impl AeronClientTimeout<CResource<aeron_client_timeout_t>> {
     #[inline]
     pub fn new(client_id: i64) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_client_timeout_t>::new(
-            move |ctx_field| {
-                let inst = aeron_client_timeout_t {
-                    client_id: client_id.into(),
-                };
-                let inner_ptr: *mut aeron_client_timeout_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_client_timeout_t {
+            client_id: client_id.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_client_timeout_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_client_timeout_t)
-                );
-                let inst: aeron_client_timeout_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_client_timeout_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_client_timeout_t)
+        );
+        let value: aeron_client_timeout_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -8330,24 +8900,14 @@ impl AeronClockCache<CResource<aeron_clock_cache_t>> {
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_clock_cache_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_clock_cache_t)
-                );
-                let inst: aeron_clock_cache_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_clock_cache_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_clock_cache_t)
+        );
+        let value: aeron_clock_cache_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -8629,53 +9189,34 @@ impl AeronCncConstants<CResource<aeron_cnc_constants_t>> {
         pid: i64,
         file_page_size: i32,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_cnc_constants_t>::new(
-            move |ctx_field| {
-                let inst = aeron_cnc_constants_t {
-                    cnc_version: cnc_version.into(),
-                    to_driver_buffer_length: to_driver_buffer_length.into(),
-                    to_clients_buffer_length: to_clients_buffer_length.into(),
-                    counter_metadata_buffer_length: counter_metadata_buffer_length.into(),
-                    counter_values_buffer_length: counter_values_buffer_length.into(),
-                    error_log_buffer_length: error_log_buffer_length.into(),
-                    client_liveness_timeout: client_liveness_timeout.into(),
-                    start_timestamp: start_timestamp.into(),
-                    pid: pid.into(),
-                    file_page_size: file_page_size.into(),
-                };
-                let inner_ptr: *mut aeron_cnc_constants_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_cnc_constants_t {
+            cnc_version: cnc_version.into(),
+            to_driver_buffer_length: to_driver_buffer_length.into(),
+            to_clients_buffer_length: to_clients_buffer_length.into(),
+            counter_metadata_buffer_length: counter_metadata_buffer_length.into(),
+            counter_values_buffer_length: counter_values_buffer_length.into(),
+            error_log_buffer_length: error_log_buffer_length.into(),
+            client_liveness_timeout: client_liveness_timeout.into(),
+            start_timestamp: start_timestamp.into(),
+            pid: pid.into(),
+            file_page_size: file_page_size.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_cnc_constants_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_cnc_constants_t)
-                );
-                let inst: aeron_cnc_constants_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_cnc_constants_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_cnc_constants_t)
+        );
+        let value: aeron_cnc_constants_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -8923,53 +9464,34 @@ impl AeronCncMetadata<CResource<aeron_cnc_metadata_t>> {
         pid: i64,
         file_page_size: i32,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_cnc_metadata_t>::new(
-            move |ctx_field| {
-                let inst = aeron_cnc_metadata_t {
-                    cnc_version: cnc_version.into(),
-                    to_driver_buffer_length: to_driver_buffer_length.into(),
-                    to_clients_buffer_length: to_clients_buffer_length.into(),
-                    counter_metadata_buffer_length: counter_metadata_buffer_length.into(),
-                    counter_values_buffer_length: counter_values_buffer_length.into(),
-                    error_log_buffer_length: error_log_buffer_length.into(),
-                    client_liveness_timeout: client_liveness_timeout.into(),
-                    start_timestamp: start_timestamp.into(),
-                    pid: pid.into(),
-                    file_page_size: file_page_size.into(),
-                };
-                let inner_ptr: *mut aeron_cnc_metadata_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_cnc_metadata_t {
+            cnc_version: cnc_version.into(),
+            to_driver_buffer_length: to_driver_buffer_length.into(),
+            to_clients_buffer_length: to_clients_buffer_length.into(),
+            counter_metadata_buffer_length: counter_metadata_buffer_length.into(),
+            counter_values_buffer_length: counter_values_buffer_length.into(),
+            error_log_buffer_length: error_log_buffer_length.into(),
+            client_liveness_timeout: client_liveness_timeout.into(),
+            start_timestamp: start_timestamp.into(),
+            pid: pid.into(),
+            file_page_size: file_page_size.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_cnc_metadata_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_cnc_metadata_t)
-                );
-                let inst: aeron_cnc_metadata_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_cnc_metadata_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_cnc_metadata_t)
+        );
+        let value: aeron_cnc_metadata_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -9214,21 +9736,11 @@ impl AeronCnc<CResource<aeron_cnc_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_cnc_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!("creating zeroed empty resource on heap {}", stringify!(aeron_cnc_t));
-                let inst: aeron_cnc_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_cnc_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!("creating zeroed empty resource on heap {}", stringify!(aeron_cnc_t));
+        let value: aeron_cnc_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -9768,24 +10280,14 @@ impl AeronCongestionControlStrategy<CResource<aeron_congestion_control_strategy_
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_congestion_control_strategy_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_congestion_control_strategy_t)
-                );
-                let inst: aeron_congestion_control_strategy_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_congestion_control_strategy_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_congestion_control_strategy_t)
+        );
+        let value: aeron_congestion_control_strategy_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -10115,6 +10617,13 @@ impl<S: ResourceStorage<aeron_context_t>> AeronContext<S> {
             }
         }
     }
+    #[doc = r" Copy native text into `destination`, reusing its allocation."]
+    #[doc = r" The String grows if needed. Null or invalid UTF-8 text becomes empty."]
+    #[inline]
+    pub fn get_dir_into(&self, destination: &mut String) {
+        let result = unsafe { aeron_context_get_dir(self.get_inner()) };
+        unsafe { copy_native_text(result, destination) };
+    }
     #[doc = r" Copy the native text into an owned string. This allocates for nonempty text."]
     #[inline]
     #[must_use]
@@ -10335,6 +10844,13 @@ impl<S: ResourceStorage<aeron_context_t>> AeronContext<S> {
             }
         }
     }
+    #[doc = r" Copy native text into `destination`, reusing its allocation."]
+    #[doc = r" The String grows if needed. Null or invalid UTF-8 text becomes empty."]
+    #[inline]
+    pub fn get_idle_strategy_init_args_into(&self, destination: &mut String) {
+        let result = unsafe { aeron_context_get_idle_strategy_init_args(self.get_inner()) };
+        unsafe { copy_native_text(result, destination) };
+    }
     #[doc = r" Copy the native text into an owned string. This allocates for nonempty text."]
     #[inline]
     #[must_use]
@@ -10394,6 +10910,13 @@ impl<S: ResourceStorage<aeron_context_t>> AeronContext<S> {
                 unsafe { std::ffi::CStr::from_ptr(result).to_str().unwrap_or("") }
             }
         }
+    }
+    #[doc = r" Copy native text into `destination`, reusing its allocation."]
+    #[doc = r" The String grows if needed. Null or invalid UTF-8 text becomes empty."]
+    #[inline]
+    pub fn get_idle_strategy_into(&self, destination: &mut String) {
+        let result = unsafe { aeron_context_get_idle_strategy(self.get_inner()) };
+        unsafe { copy_native_text(result, destination) };
     }
     #[doc = r" Copy the native text into an owned string. This allocates for nonempty text."]
     #[inline]
@@ -10495,6 +11018,13 @@ impl<S: ResourceStorage<aeron_context_t>> AeronContext<S> {
             }
         }
     }
+    #[doc = r" Copy native text into `destination`, reusing its allocation."]
+    #[doc = r" The String grows if needed. Null or invalid UTF-8 text becomes empty."]
+    #[inline]
+    pub fn get_client_name_into(&self, destination: &mut String) {
+        let result = unsafe { aeron_context_get_client_name(self.get_inner()) };
+        unsafe { copy_native_text(result, destination) };
+    }
     #[doc = r" Copy the native text into an owned string. This allocates for nonempty text."]
     #[inline]
     #[must_use]
@@ -10556,7 +11086,7 @@ impl<S: ResourceStorage<aeron_context_t>> AeronContext<S> {
             if result >= 0 {
                 if let Some(__handler) = &handler {
                     if let Some(__inner) = self.inner.as_owned() {
-                        __inner.add_dependency(__handler.clone());
+                        __inner.add_shared_handler_dependency(__handler.clone());
                     }
                 }
             }
@@ -10656,7 +11186,7 @@ impl<S: ResourceStorage<aeron_context_t>> AeronContext<S> {
             if result >= 0 {
                 if let Some(__handler) = &handler {
                     if let Some(__inner) = self.inner.as_owned() {
-                        __inner.add_dependency(__handler.clone());
+                        __inner.add_shared_handler_dependency(__handler.clone());
                     }
                 }
             }
@@ -10749,7 +11279,7 @@ impl<S: ResourceStorage<aeron_context_t>> AeronContext<S> {
             if result >= 0 {
                 if let Some(__handler) = &handler {
                     if let Some(__inner) = self.inner.as_owned() {
-                        __inner.add_dependency(__handler.clone());
+                        __inner.add_shared_handler_dependency(__handler.clone());
                     }
                 }
             }
@@ -10844,7 +11374,7 @@ impl<S: ResourceStorage<aeron_context_t>> AeronContext<S> {
             if result >= 0 {
                 if let Some(__handler) = &handler {
                     if let Some(__inner) = self.inner.as_owned() {
-                        __inner.add_dependency(__handler.clone());
+                        __inner.add_shared_handler_dependency(__handler.clone());
                     }
                 }
             }
@@ -10937,7 +11467,7 @@ impl<S: ResourceStorage<aeron_context_t>> AeronContext<S> {
             if result >= 0 {
                 if let Some(__handler) = &handler {
                     if let Some(__inner) = self.inner.as_owned() {
-                        __inner.add_dependency(__handler.clone());
+                        __inner.add_shared_handler_dependency(__handler.clone());
                     }
                 }
             }
@@ -11032,7 +11562,7 @@ impl<S: ResourceStorage<aeron_context_t>> AeronContext<S> {
             if result >= 0 {
                 if let Some(__handler) = &handler {
                     if let Some(__inner) = self.inner.as_owned() {
-                        __inner.add_dependency(__handler.clone());
+                        __inner.add_shared_handler_dependency(__handler.clone());
                     }
                 }
             }
@@ -11129,7 +11659,7 @@ impl<S: ResourceStorage<aeron_context_t>> AeronContext<S> {
             if result >= 0 {
                 if let Some(__handler) = &handler {
                     if let Some(__inner) = self.inner.as_owned() {
-                        __inner.add_dependency(__handler.clone());
+                        __inner.add_shared_handler_dependency(__handler.clone());
                     }
                 }
             }
@@ -11222,7 +11752,7 @@ impl<S: ResourceStorage<aeron_context_t>> AeronContext<S> {
             if result >= 0 {
                 if let Some(__handler) = &handler {
                     if let Some(__inner) = self.inner.as_owned() {
-                        __inner.add_dependency(__handler.clone());
+                        __inner.add_shared_handler_dependency(__handler.clone());
                     }
                 }
             }
@@ -11356,7 +11886,7 @@ impl<S: ResourceStorage<aeron_context_t>> AeronContext<S> {
             if result >= 0 {
                 if let Some(__handler) = &value {
                     if let Some(__inner) = self.inner.as_owned() {
-                        __inner.add_dependency(__handler.clone());
+                        __inner.add_shared_handler_dependency(__handler.clone());
                     }
                 }
             }
@@ -11557,45 +12087,26 @@ impl<S: ResourceStorage<aeron_correlated_command_t>> core::fmt::Debug for AeronC
 impl AeronCorrelatedCommand<CResource<aeron_correlated_command_t>> {
     #[inline]
     pub fn new(client_id: i64, correlation_id: i64) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_correlated_command_t>::new(
-            move |ctx_field| {
-                let inst = aeron_correlated_command_t {
-                    client_id: client_id.into(),
-                    correlation_id: correlation_id.into(),
-                };
-                let inner_ptr: *mut aeron_correlated_command_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_correlated_command_t {
+            client_id: client_id.into(),
+            correlation_id: correlation_id.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_correlated_command_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_correlated_command_t)
-                );
-                let inst: aeron_correlated_command_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_correlated_command_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_correlated_command_t)
+        );
+        let value: aeron_correlated_command_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -11795,45 +12306,26 @@ impl AeronCounterCommand<CResource<aeron_counter_command_t>> {
         correlated: AeronCorrelatedCommand<Inline<aeron_correlated_command_t>>,
         type_id: i32,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_counter_command_t>::new(
-            move |ctx_field| {
-                let inst = aeron_counter_command_t {
-                    correlated: correlated.into(),
-                    type_id: type_id.into(),
-                };
-                let inner_ptr: *mut aeron_counter_command_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_counter_command_t {
+            correlated: correlated.into(),
+            type_id: type_id.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_counter_command_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_counter_command_t)
-                );
-                let inst: aeron_counter_command_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_counter_command_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_counter_command_t)
+        );
+        let value: aeron_counter_command_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -12026,46 +12518,27 @@ impl<S: ResourceStorage<aeron_counter_constants_t>> core::fmt::Debug for AeronCo
 impl AeronCounterConstants<CResource<aeron_counter_constants_t>> {
     #[inline]
     pub fn new(correlation_id: i64, registration_id: i64, counter_id: i32) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_counter_constants_t>::new(
-            move |ctx_field| {
-                let inst = aeron_counter_constants_t {
-                    correlation_id: correlation_id.into(),
-                    registration_id: registration_id.into(),
-                    counter_id: counter_id.into(),
-                };
-                let inner_ptr: *mut aeron_counter_constants_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_counter_constants_t {
+            correlation_id: correlation_id.into(),
+            registration_id: registration_id.into(),
+            counter_id: counter_id.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_counter_constants_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_counter_constants_t)
-                );
-                let inst: aeron_counter_constants_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_counter_constants_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_counter_constants_t)
+        );
+        let value: aeron_counter_constants_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -12261,45 +12734,26 @@ impl<S: ResourceStorage<aeron_counter_link_t>> core::fmt::Debug for AeronCounter
 impl AeronCounterLink<CResource<aeron_counter_link_t>> {
     #[inline]
     pub fn new(counter_id: i32, registration_id: i64) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_counter_link_t>::new(
-            move |ctx_field| {
-                let inst = aeron_counter_link_t {
-                    counter_id: counter_id.into(),
-                    registration_id: registration_id.into(),
-                };
-                let inner_ptr: *mut aeron_counter_link_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_counter_link_t {
+            counter_id: counter_id.into(),
+            registration_id: registration_id.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_counter_link_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_counter_link_t)
-                );
-                let inst: aeron_counter_link_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_counter_link_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_counter_link_t)
+        );
+        let value: aeron_counter_link_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -12503,49 +12957,30 @@ impl AeronCounterMetadataDescriptor<CResource<aeron_counter_metadata_descriptor_
         label_length: i32,
         label: [u8; 380usize],
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_counter_metadata_descriptor_t>::new(
-            move |ctx_field| {
-                let inst = aeron_counter_metadata_descriptor_t {
-                    state: state.into(),
-                    type_id: type_id.into(),
-                    free_for_reuse_deadline_ms: free_for_reuse_deadline_ms.into(),
-                    key: key.into(),
-                    label_length: label_length.into(),
-                    label: label.into(),
-                };
-                let inner_ptr: *mut aeron_counter_metadata_descriptor_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_counter_metadata_descriptor_t {
+            state: state.into(),
+            type_id: type_id.into(),
+            free_for_reuse_deadline_ms: free_for_reuse_deadline_ms.into(),
+            key: key.into(),
+            label_length: label_length.into(),
+            label: label.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_counter_metadata_descriptor_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_counter_metadata_descriptor_t)
-                );
-                let inst: aeron_counter_metadata_descriptor_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_counter_metadata_descriptor_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_counter_metadata_descriptor_t)
+        );
+        let value: aeron_counter_metadata_descriptor_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -13025,45 +13460,26 @@ impl<S: ResourceStorage<aeron_counter_update_t>> core::fmt::Debug for AeronCount
 impl AeronCounterUpdate<CResource<aeron_counter_update_t>> {
     #[inline]
     pub fn new(correlation_id: i64, counter_id: i32) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_counter_update_t>::new(
-            move |ctx_field| {
-                let inst = aeron_counter_update_t {
-                    correlation_id: correlation_id.into(),
-                    counter_id: counter_id.into(),
-                };
-                let inner_ptr: *mut aeron_counter_update_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_counter_update_t {
+            correlation_id: correlation_id.into(),
+            counter_id: counter_id.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_counter_update_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_counter_update_t)
-                );
-                let inst: aeron_counter_update_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_counter_update_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_counter_update_t)
+        );
+        let value: aeron_counter_update_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -13262,48 +13678,29 @@ impl AeronCounterValueDescriptor<CResource<aeron_counter_value_descriptor_t>> {
         reference_id: i64,
         pad1: [u8; 96usize],
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_counter_value_descriptor_t>::new(
-            move |ctx_field| {
-                let inst = aeron_counter_value_descriptor_t {
-                    counter_value: counter_value.into(),
-                    registration_id: registration_id.into(),
-                    owner_id: owner_id.into(),
-                    reference_id: reference_id.into(),
-                    pad1: pad1.into(),
-                };
-                let inner_ptr: *mut aeron_counter_value_descriptor_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_counter_value_descriptor_t {
+            counter_value: counter_value.into(),
+            registration_id: registration_id.into(),
+            owner_id: owner_id.into(),
+            reference_id: reference_id.into(),
+            pad1: pad1.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_counter_value_descriptor_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_counter_value_descriptor_t)
-                );
-                let inst: aeron_counter_value_descriptor_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_counter_value_descriptor_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_counter_value_descriptor_t)
+        );
+        let value: aeron_counter_value_descriptor_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -13536,30 +13933,21 @@ impl AeronCountersManager<CResource<aeron_counters_manager_t>> {
         free_to_reuse_timeout_ms: i64,
     ) -> Result<Self, AeronCError> {
         let cached_clock_copy = cached_clock;
-        let r_constructor = ManagedCResource::<aeron_counters_manager_t>::new(
-            move |ctx_field| {
-                let inst = aeron_counters_manager_t {
-                    values: values.into(),
-                    metadata: metadata.as_ptr() as *mut _,
-                    values_length: metadata.len() as _,
-                    metadata_length: metadata_length.into(),
-                    max_counter_id: max_counter_id.into(),
-                    id_high_water_mark: id_high_water_mark.into(),
-                    free_list: free_list as *mut _,
-                    free_list_index: free_list_index.into(),
-                    free_list_length: free_list_length.into(),
-                    cached_clock: cached_clock.into(),
-                    free_to_reuse_timeout_ms: free_to_reuse_timeout_ms.into(),
-                };
-                let inner_ptr: *mut aeron_counters_manager_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_counters_manager_t {
+            values: values.into(),
+            metadata: metadata.as_ptr() as *mut _,
+            values_length: metadata.len() as _,
+            metadata_length: metadata_length.into(),
+            max_counter_id: max_counter_id.into(),
+            id_high_water_mark: id_high_water_mark.into(),
+            free_list: free_list as *mut _,
+            free_list_index: free_list_index.into(),
+            free_list_length: free_list_length.into(),
+            cached_clock: cached_clock.into(),
+            free_to_reuse_timeout_ms: free_to_reuse_timeout_ms.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -13569,24 +13957,14 @@ impl AeronCountersManager<CResource<aeron_counters_manager_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_counters_manager_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_counters_manager_t)
-                );
-                let inst: aeron_counters_manager_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_counters_manager_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_counters_manager_t)
+        );
+        let value: aeron_counters_manager_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -14208,23 +14586,14 @@ impl AeronCountersReaderBuffers<CResource<aeron_counters_reader_buffers_t>> {
     #[doc = r" # Safety"]
     #[doc = r" Pointer fields must refer to valid storage for every use of this struct."]
     pub unsafe fn new(values: *mut u8, metadata: &mut [u8], metadata_length: usize) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_counters_reader_buffers_t>::new(
-            move |ctx_field| {
-                let inst = aeron_counters_reader_buffers_t {
-                    values: values.into(),
-                    metadata: metadata.as_ptr() as *mut _,
-                    values_length: metadata.len() as _,
-                    metadata_length: metadata_length.into(),
-                };
-                let inner_ptr: *mut aeron_counters_reader_buffers_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_counters_reader_buffers_t {
+            values: values.into(),
+            metadata: metadata.as_ptr() as *mut _,
+            values_length: metadata.len() as _,
+            metadata_length: metadata_length.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -14234,24 +14603,14 @@ impl AeronCountersReaderBuffers<CResource<aeron_counters_reader_buffers_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_counters_reader_buffers_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_counters_reader_buffers_t)
-                );
-                let inst: aeron_counters_reader_buffers_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_counters_reader_buffers_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_counters_reader_buffers_t)
+        );
+        let value: aeron_counters_reader_buffers_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -15219,42 +15578,23 @@ impl<S: ResourceStorage<aeron_data_header_as_longs_t>> core::fmt::Debug for Aero
 impl AeronDataHeaderAsLongs<CResource<aeron_data_header_as_longs_t>> {
     #[inline]
     pub fn new(hdr: [u64; 4usize]) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_data_header_as_longs_t>::new(
-            move |ctx_field| {
-                let inst = aeron_data_header_as_longs_t { hdr: hdr.into() };
-                let inner_ptr: *mut aeron_data_header_as_longs_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_data_header_as_longs_t { hdr: hdr.into() };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_data_header_as_longs_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_data_header_as_longs_t)
-                );
-                let inst: aeron_data_header_as_longs_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_data_header_as_longs_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_data_header_as_longs_t)
+        );
+        let value: aeron_data_header_as_longs_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -15459,49 +15799,30 @@ impl AeronDataHeader<CResource<aeron_data_header_t>> {
         term_id: i32,
         reserved_value: i64,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_data_header_t>::new(
-            move |ctx_field| {
-                let inst = aeron_data_header_t {
-                    frame_header: frame_header.into(),
-                    term_offset: term_offset.into(),
-                    session_id: session_id.into(),
-                    stream_id: stream_id.into(),
-                    term_id: term_id.into(),
-                    reserved_value: reserved_value.into(),
-                };
-                let inner_ptr: *mut aeron_data_header_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_data_header_t {
+            frame_header: frame_header.into(),
+            term_offset: term_offset.into(),
+            session_id: session_id.into(),
+            stream_id: stream_id.into(),
+            term_id: term_id.into(),
+            reserved_value: reserved_value.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_data_header_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_data_header_t)
-                );
-                let inst: aeron_data_header_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_data_header_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_data_header_t)
+        );
+        let value: aeron_data_header_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -15735,23 +16056,14 @@ impl AeronDataPacketDispatcherStreamInterest<CResource<aeron_data_packet_dispatc
         image_by_session_id_map: AeronInt64ToPtrHashMap<Inline<aeron_int64_to_ptr_hash_map_t>>,
         state_by_session_id_map: AeronInt64CounterMap<Inline<aeron_int64_counter_map_t>>,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_data_packet_dispatcher_stream_interest_t>::new(
-            move |ctx_field| {
-                let inst = aeron_data_packet_dispatcher_stream_interest_t {
-                    is_all_sessions: is_all_sessions.into(),
-                    subscribed_sessions: subscribed_sessions.into(),
-                    image_by_session_id_map: image_by_session_id_map.into(),
-                    state_by_session_id_map: state_by_session_id_map.into(),
-                };
-                let inner_ptr: *mut aeron_data_packet_dispatcher_stream_interest_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_data_packet_dispatcher_stream_interest_t {
+            is_all_sessions: is_all_sessions.into(),
+            subscribed_sessions: subscribed_sessions.into(),
+            image_by_session_id_map: image_by_session_id_map.into(),
+            state_by_session_id_map: state_by_session_id_map.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -15761,24 +16073,14 @@ impl AeronDataPacketDispatcherStreamInterest<CResource<aeron_data_packet_dispatc
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_data_packet_dispatcher_stream_interest_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_data_packet_dispatcher_stream_interest_t)
-                );
-                let inst: aeron_data_packet_dispatcher_stream_interest_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_data_packet_dispatcher_stream_interest_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_data_packet_dispatcher_stream_interest_t)
+        );
+        let value: aeron_data_packet_dispatcher_stream_interest_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -16011,25 +16313,16 @@ impl AeronDataPacketDispatcher<CResource<aeron_data_packet_dispatcher_t>> {
     ) -> Result<Self, AeronCError> {
         let conductor_proxy_copy = conductor_proxy;
         let receiver_copy = receiver;
-        let r_constructor = ManagedCResource::<aeron_data_packet_dispatcher_t>::new(
-            move |ctx_field| {
-                let inst = aeron_data_packet_dispatcher_t {
-                    ignored_sessions_map: ignored_sessions_map.into(),
-                    session_by_stream_id_map: session_by_stream_id_map.into(),
-                    tokens: tokens.into(),
-                    conductor_proxy: conductor_proxy.into(),
-                    receiver: receiver.into(),
-                    stream_session_limit: stream_session_limit.into(),
-                };
-                let inner_ptr: *mut aeron_data_packet_dispatcher_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_data_packet_dispatcher_t {
+            ignored_sessions_map: ignored_sessions_map.into(),
+            session_by_stream_id_map: session_by_stream_id_map.into(),
+            tokens: tokens.into(),
+            conductor_proxy: conductor_proxy.into(),
+            receiver: receiver.into(),
+            stream_session_limit: stream_session_limit.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -16039,24 +16332,14 @@ impl AeronDataPacketDispatcher<CResource<aeron_data_packet_dispatcher_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_data_packet_dispatcher_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_data_packet_dispatcher_t)
-                );
-                let inst: aeron_data_packet_dispatcher_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_data_packet_dispatcher_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_data_packet_dispatcher_t)
+        );
+        let value: aeron_data_packet_dispatcher_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -16754,24 +17037,15 @@ impl AeronDeque<CResource<aeron_deque_t>> {
         first_element: usize,
         last_element: usize,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_deque_t>::new(
-            move |ctx_field| {
-                let inst = aeron_deque_t {
-                    data: data.into(),
-                    element_count: element_count.into(),
-                    element_size: element_size.into(),
-                    first_element: first_element.into(),
-                    last_element: last_element.into(),
-                };
-                let inner_ptr: *mut aeron_deque_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_deque_t {
+            data: data.into(),
+            element_count: element_count.into(),
+            element_size: element_size.into(),
+            first_element: first_element.into(),
+            last_element: last_element.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -16781,21 +17055,11 @@ impl AeronDeque<CResource<aeron_deque_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_deque_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!("creating zeroed empty resource on heap {}", stringify!(aeron_deque_t));
-                let inst: aeron_deque_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_deque_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!("creating zeroed empty resource on heap {}", stringify!(aeron_deque_t));
+        let value: aeron_deque_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -17085,46 +17349,27 @@ impl AeronDestinationByIdCommand<CResource<aeron_destination_by_id_command_t>> {
         resource_registration_id: i64,
         destination_registration_id: i64,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_destination_by_id_command_t>::new(
-            move |ctx_field| {
-                let inst = aeron_destination_by_id_command_t {
-                    correlated: correlated.into(),
-                    resource_registration_id: resource_registration_id.into(),
-                    destination_registration_id: destination_registration_id.into(),
-                };
-                let inner_ptr: *mut aeron_destination_by_id_command_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_destination_by_id_command_t {
+            correlated: correlated.into(),
+            resource_registration_id: resource_registration_id.into(),
+            destination_registration_id: destination_registration_id.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_destination_by_id_command_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_destination_by_id_command_t)
-                );
-                let inst: aeron_destination_by_id_command_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_destination_by_id_command_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_destination_by_id_command_t)
+        );
+        let value: aeron_destination_by_id_command_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -17335,46 +17580,27 @@ impl AeronDestinationCommand<CResource<aeron_destination_command_t>> {
         registration_id: i64,
         channel_length: i32,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_destination_command_t>::new(
-            move |ctx_field| {
-                let inst = aeron_destination_command_t {
-                    correlated: correlated.into(),
-                    registration_id: registration_id.into(),
-                    channel_length: channel_length.into(),
-                };
-                let inner_ptr: *mut aeron_destination_command_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_destination_command_t {
+            correlated: correlated.into(),
+            registration_id: registration_id.into(),
+            channel_length: channel_length.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_destination_command_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_destination_command_t)
-                );
-                let inst: aeron_destination_command_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_destination_command_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_destination_command_t)
+        );
+        let value: aeron_destination_command_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -17594,21 +17820,12 @@ impl AeronDistinctErrorLogObservationList<CResource<aeron_distinct_error_log_obs
     #[doc = r" Pointer fields must refer to valid storage for every use of this struct."]
     pub unsafe fn new(num_observations: u64, observations: &AeronDistinctObservation) -> Result<Self, AeronCError> {
         let observations_copy = observations;
-        let r_constructor = ManagedCResource::<aeron_distinct_error_log_observation_list_t>::new(
-            move |ctx_field| {
-                let inst = aeron_distinct_error_log_observation_list_t {
-                    num_observations: num_observations.into(),
-                    observations: observations.into(),
-                };
-                let inner_ptr: *mut aeron_distinct_error_log_observation_list_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_distinct_error_log_observation_list_t {
+            num_observations: num_observations.into(),
+            observations: observations.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -17618,24 +17835,14 @@ impl AeronDistinctErrorLogObservationList<CResource<aeron_distinct_error_log_obs
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_distinct_error_log_observation_list_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_distinct_error_log_observation_list_t)
-                );
-                let inst: aeron_distinct_error_log_observation_list_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_distinct_error_log_observation_list_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_distinct_error_log_observation_list_t)
+        );
+        let value: aeron_distinct_error_log_observation_list_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -17863,25 +18070,16 @@ impl AeronDistinctErrorLog<CResource<aeron_distinct_error_log_t>> {
         mutex: aeron_mutex_t,
     ) -> Result<Self, AeronCError> {
         let observation_list_copy = observation_list;
-        let r_constructor = ManagedCResource::<aeron_distinct_error_log_t>::new(
-            move |ctx_field| {
-                let inst = aeron_distinct_error_log_t {
-                    buffer: buffer.into(),
-                    observation_list: observation_list.into(),
-                    buffer_capacity: buffer_capacity.into(),
-                    next_offset: next_offset.into(),
-                    clock: clock.into(),
-                    mutex: mutex.into(),
-                };
-                let inner_ptr: *mut aeron_distinct_error_log_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_distinct_error_log_t {
+            buffer: buffer.into(),
+            observation_list: observation_list.into(),
+            buffer_capacity: buffer_capacity.into(),
+            next_offset: next_offset.into(),
+            clock: clock.into(),
+            mutex: mutex.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -17891,24 +18089,14 @@ impl AeronDistinctErrorLog<CResource<aeron_distinct_error_log_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_distinct_error_log_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_distinct_error_log_t)
-                );
-                let inst: aeron_distinct_error_log_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_distinct_error_log_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_distinct_error_log_t)
+        );
+        let value: aeron_distinct_error_log_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -18218,47 +18406,28 @@ impl AeronDistinctObservation<CResource<aeron_distinct_observation_t>> {
         offset: usize,
         description_length: usize,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_distinct_observation_t>::new(
-            move |ctx_field| {
-                let inst = aeron_distinct_observation_t {
-                    description: description.as_ptr(),
-                    error_code: error_code.into(),
-                    offset: offset.into(),
-                    description_length: description_length.into(),
-                };
-                let inner_ptr: *mut aeron_distinct_observation_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_distinct_observation_t {
+            description: description.as_ptr(),
+            error_code: error_code.into(),
+            offset: offset.into(),
+            description_length: description_length.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_distinct_observation_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_distinct_observation_t)
-                );
-                let inst: aeron_distinct_observation_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_distinct_observation_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_distinct_observation_t)
+        );
+        let value: aeron_distinct_observation_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -18485,24 +18654,14 @@ impl AeronDlLoadedLibsState<CResource<aeron_dl_loaded_libs_state_t>> {
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_dl_loaded_libs_state_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_dl_loaded_libs_state_t)
-                );
-                let inst: aeron_dl_loaded_libs_state_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_dl_loaded_libs_state_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_dl_loaded_libs_state_t)
+        );
+        let value: aeron_dl_loaded_libs_state_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -18675,22 +18834,13 @@ impl AeronDriverConductorClientCommand<CResource<aeron_driver_conductor_client_c
         correlated: &AeronCorrelatedCommand,
     ) -> Result<Self, AeronCError> {
         let correlated_copy = correlated;
-        let r_constructor = ManagedCResource::<aeron_driver_conductor_client_command_t>::new(
-            move |ctx_field| {
-                let inst = aeron_driver_conductor_client_command_t {
-                    execute: execute.into(),
-                    free: free.into(),
-                    correlated: correlated.into(),
-                };
-                let inner_ptr: *mut aeron_driver_conductor_client_command_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_driver_conductor_client_command_t {
+            execute: execute.into(),
+            free: free.into(),
+            correlated: correlated.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -18700,24 +18850,14 @@ impl AeronDriverConductorClientCommand<CResource<aeron_driver_conductor_client_c
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_driver_conductor_client_command_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_driver_conductor_client_command_t)
-                );
-                let inst: aeron_driver_conductor_client_command_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_driver_conductor_client_command_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_driver_conductor_client_command_t)
+        );
+        let value: aeron_driver_conductor_client_command_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -18976,21 +19116,12 @@ impl AeronDriverConductorDriverCommand<CResource<aeron_driver_conductor_driver_c
             ),
         >,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_driver_conductor_driver_command_t>::new(
-            move |ctx_field| {
-                let inst = aeron_driver_conductor_driver_command_t {
-                    execute: execute.into(),
-                    free: free.into(),
-                };
-                let inner_ptr: *mut aeron_driver_conductor_driver_command_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_driver_conductor_driver_command_t {
+            execute: execute.into(),
+            free: free.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -19000,24 +19131,14 @@ impl AeronDriverConductorDriverCommand<CResource<aeron_driver_conductor_driver_c
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_driver_conductor_driver_command_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_driver_conductor_driver_command_t)
-                );
-                let inst: aeron_driver_conductor_driver_command_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_driver_conductor_driver_command_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_driver_conductor_driver_command_t)
+        );
+        let value: aeron_driver_conductor_driver_command_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -19239,22 +19360,13 @@ impl AeronDriverConductorProxy<CResource<aeron_driver_conductor_proxy_t>> {
     ) -> Result<Self, AeronCError> {
         let conductor_copy = conductor;
         let command_queue_copy = command_queue;
-        let r_constructor = ManagedCResource::<aeron_driver_conductor_proxy_t>::new(
-            move |ctx_field| {
-                let inst = aeron_driver_conductor_proxy_t {
-                    conductor: conductor.into(),
-                    command_queue: command_queue.into(),
-                    fail_counter: fail_counter as *mut _,
-                };
-                let inner_ptr: *mut aeron_driver_conductor_proxy_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_driver_conductor_proxy_t {
+            conductor: conductor.into(),
+            command_queue: command_queue.into(),
+            fail_counter: fail_counter as *mut _,
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -19264,24 +19376,14 @@ impl AeronDriverConductorProxy<CResource<aeron_driver_conductor_proxy_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_driver_conductor_proxy_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_driver_conductor_proxy_t)
-                );
-                let inst: aeron_driver_conductor_proxy_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_driver_conductor_proxy_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_driver_conductor_proxy_t)
+        );
+        let value: aeron_driver_conductor_proxy_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -19919,54 +20021,45 @@ impl AeronDriverConductor<CResource<aeron_driver_conductor_t>> {
         let context_copy = context;
         let client_command_copy = client_command;
         let driver_command_copy = driver_command;
-        let r_constructor = ManagedCResource::<aeron_driver_conductor_t>::new(
-            move |ctx_field| {
-                let inst = aeron_driver_conductor_t {
-                    context: context.into(),
-                    to_driver_commands: to_driver_commands.into(),
-                    to_clients: to_clients.into(),
-                    error_log: error_log.into(),
-                    counters_manager: counters_manager.into(),
-                    system_counters: system_counters.into(),
-                    conductor_proxy: conductor_proxy.into(),
-                    loss_reporter: loss_reporter.into(),
-                    send_channel_endpoint_by_channel_map: send_channel_endpoint_by_channel_map.into(),
-                    receive_channel_endpoint_by_channel_map: receive_channel_endpoint_by_channel_map.into(),
-                    clients: clients.into(),
-                    ipc_subscriptions: ipc_subscriptions.into(),
-                    ipc_publications: ipc_publications.into(),
-                    network_subscriptions: network_subscriptions.into(),
-                    spy_subscriptions: spy_subscriptions.into(),
-                    network_publications: network_publications.into(),
-                    send_channel_endpoints: send_channel_endpoints.into(),
-                    receive_channel_endpoints: receive_channel_endpoints.into(),
-                    publication_images: publication_images.into(),
-                    lingering_resources: lingering_resources.into(),
-                    errors_counter: errors_counter as *mut _,
-                    images_rejected_counter: images_rejected_counter as *mut _,
-                    unblocked_commands_counter: unblocked_commands_counter as *mut _,
-                    client_timeouts_counter: client_timeouts_counter as *mut _,
-                    clock_update_deadline_ns: clock_update_deadline_ns.into(),
-                    next_session_id: next_session_id.into(),
-                    publication_reserved_session_id_low: publication_reserved_session_id_low.into(),
-                    publication_reserved_session_id_high: publication_reserved_session_id_high.into(),
-                    timeout_check_deadline_ns: timeout_check_deadline_ns.into(),
-                    time_of_last_to_driver_position_change_ns: time_of_last_to_driver_position_change_ns.into(),
-                    last_command_consumer_position: last_command_consumer_position.into(),
-                    is_started: is_started.into(),
-                    client_command: client_command.into(),
-                    driver_command: driver_command.into(),
-                    padding: padding.into(),
-                };
-                let inner_ptr: *mut aeron_driver_conductor_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_driver_conductor_t {
+            context: context.into(),
+            to_driver_commands: to_driver_commands.into(),
+            to_clients: to_clients.into(),
+            error_log: error_log.into(),
+            counters_manager: counters_manager.into(),
+            system_counters: system_counters.into(),
+            conductor_proxy: conductor_proxy.into(),
+            loss_reporter: loss_reporter.into(),
+            send_channel_endpoint_by_channel_map: send_channel_endpoint_by_channel_map.into(),
+            receive_channel_endpoint_by_channel_map: receive_channel_endpoint_by_channel_map.into(),
+            clients: clients.into(),
+            ipc_subscriptions: ipc_subscriptions.into(),
+            ipc_publications: ipc_publications.into(),
+            network_subscriptions: network_subscriptions.into(),
+            spy_subscriptions: spy_subscriptions.into(),
+            network_publications: network_publications.into(),
+            send_channel_endpoints: send_channel_endpoints.into(),
+            receive_channel_endpoints: receive_channel_endpoints.into(),
+            publication_images: publication_images.into(),
+            lingering_resources: lingering_resources.into(),
+            errors_counter: errors_counter as *mut _,
+            images_rejected_counter: images_rejected_counter as *mut _,
+            unblocked_commands_counter: unblocked_commands_counter as *mut _,
+            client_timeouts_counter: client_timeouts_counter as *mut _,
+            clock_update_deadline_ns: clock_update_deadline_ns.into(),
+            next_session_id: next_session_id.into(),
+            publication_reserved_session_id_low: publication_reserved_session_id_low.into(),
+            publication_reserved_session_id_high: publication_reserved_session_id_high.into(),
+            timeout_check_deadline_ns: timeout_check_deadline_ns.into(),
+            time_of_last_to_driver_position_change_ns: time_of_last_to_driver_position_change_ns.into(),
+            last_command_consumer_position: last_command_consumer_position.into(),
+            is_started: is_started.into(),
+            client_command: client_command.into(),
+            driver_command: driver_command.into(),
+            padding: padding.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -19976,24 +20069,14 @@ impl AeronDriverConductor<CResource<aeron_driver_conductor_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_driver_conductor_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_driver_conductor_t)
-                );
-                let inst: aeron_driver_conductor_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_driver_conductor_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_driver_conductor_t)
+        );
+        let value: aeron_driver_conductor_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -22337,21 +22420,12 @@ impl AeronDriverContextBindingsClientdEntry<CResource<aeron_driver_context_bindi
     #[doc = r" # Safety"]
     #[doc = r" Pointer fields must refer to valid storage for every use of this struct."]
     pub unsafe fn new(name: &std::ffi::CStr, clientd: *mut ::std::os::raw::c_void) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_driver_context_bindings_clientd_entry_t>::new(
-            move |ctx_field| {
-                let inst = aeron_driver_context_bindings_clientd_entry_t {
-                    name: name.as_ptr(),
-                    clientd: clientd.into(),
-                };
-                let inner_ptr: *mut aeron_driver_context_bindings_clientd_entry_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_driver_context_bindings_clientd_entry_t {
+            name: name.as_ptr(),
+            clientd: clientd.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -22361,24 +22435,14 @@ impl AeronDriverContextBindingsClientdEntry<CResource<aeron_driver_context_bindi
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_driver_context_bindings_clientd_entry_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_driver_context_bindings_clientd_entry_t)
-                );
-                let inst: aeron_driver_context_bindings_clientd_entry_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_driver_context_bindings_clientd_entry_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_driver_context_bindings_clientd_entry_t)
+        );
+        let value: aeron_driver_context_bindings_clientd_entry_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -24573,6 +24637,13 @@ impl<S: ResourceStorage<aeron_driver_context_t>> AeronDriverContext<S> {
             }
         }
     }
+    #[doc = r" Copy native text into `destination`, reusing its allocation."]
+    #[doc = r" The String grows if needed. Null or invalid UTF-8 text becomes empty."]
+    #[inline]
+    pub fn get_dir_into(&self, destination: &mut String) {
+        let result = unsafe { aeron_driver_context_get_dir(self.get_inner()) };
+        unsafe { copy_native_text(result, destination) };
+    }
     #[doc = r" Copy the native text into an owned string. This allocates for nonempty text."]
     #[inline]
     #[must_use]
@@ -26173,6 +26244,13 @@ impl<S: ResourceStorage<aeron_driver_context_t>> AeronDriverContext<S> {
             }
         }
     }
+    #[doc = r" Copy native text into `destination`, reusing its allocation."]
+    #[doc = r" The String grows if needed. Null or invalid UTF-8 text becomes empty."]
+    #[inline]
+    pub fn get_sender_idle_strategy_into(&self, destination: &mut String) {
+        let result = unsafe { aeron_driver_context_get_sender_idle_strategy(self.get_inner()) };
+        unsafe { copy_native_text(result, destination) };
+    }
     #[doc = r" Copy the native text into an owned string. This allocates for nonempty text."]
     #[inline]
     #[must_use]
@@ -26232,6 +26310,13 @@ impl<S: ResourceStorage<aeron_driver_context_t>> AeronDriverContext<S> {
                 unsafe { std::ffi::CStr::from_ptr(result).to_str().unwrap_or("") }
             }
         }
+    }
+    #[doc = r" Copy native text into `destination`, reusing its allocation."]
+    #[doc = r" The String grows if needed. Null or invalid UTF-8 text becomes empty."]
+    #[inline]
+    pub fn get_conductor_idle_strategy_into(&self, destination: &mut String) {
+        let result = unsafe { aeron_driver_context_get_conductor_idle_strategy(self.get_inner()) };
+        unsafe { copy_native_text(result, destination) };
     }
     #[doc = r" Copy the native text into an owned string. This allocates for nonempty text."]
     #[inline]
@@ -26293,6 +26378,13 @@ impl<S: ResourceStorage<aeron_driver_context_t>> AeronDriverContext<S> {
             }
         }
     }
+    #[doc = r" Copy native text into `destination`, reusing its allocation."]
+    #[doc = r" The String grows if needed. Null or invalid UTF-8 text becomes empty."]
+    #[inline]
+    pub fn get_receiver_idle_strategy_into(&self, destination: &mut String) {
+        let result = unsafe { aeron_driver_context_get_receiver_idle_strategy(self.get_inner()) };
+        unsafe { copy_native_text(result, destination) };
+    }
     #[doc = r" Copy the native text into an owned string. This allocates for nonempty text."]
     #[inline]
     #[must_use]
@@ -26352,6 +26444,13 @@ impl<S: ResourceStorage<aeron_driver_context_t>> AeronDriverContext<S> {
                 unsafe { std::ffi::CStr::from_ptr(result).to_str().unwrap_or("") }
             }
         }
+    }
+    #[doc = r" Copy native text into `destination`, reusing its allocation."]
+    #[doc = r" The String grows if needed. Null or invalid UTF-8 text becomes empty."]
+    #[inline]
+    pub fn get_sharednetwork_idle_strategy_into(&self, destination: &mut String) {
+        let result = unsafe { aeron_driver_context_get_sharednetwork_idle_strategy(self.get_inner()) };
+        unsafe { copy_native_text(result, destination) };
     }
     #[doc = r" Copy the native text into an owned string. This allocates for nonempty text."]
     #[inline]
@@ -26413,6 +26512,13 @@ impl<S: ResourceStorage<aeron_driver_context_t>> AeronDriverContext<S> {
             }
         }
     }
+    #[doc = r" Copy native text into `destination`, reusing its allocation."]
+    #[doc = r" The String grows if needed. Null or invalid UTF-8 text becomes empty."]
+    #[inline]
+    pub fn get_shared_idle_strategy_into(&self, destination: &mut String) {
+        let result = unsafe { aeron_driver_context_get_shared_idle_strategy(self.get_inner()) };
+        unsafe { copy_native_text(result, destination) };
+    }
     #[doc = r" Copy the native text into an owned string. This allocates for nonempty text."]
     #[inline]
     #[must_use]
@@ -26472,6 +26578,13 @@ impl<S: ResourceStorage<aeron_driver_context_t>> AeronDriverContext<S> {
                 unsafe { std::ffi::CStr::from_ptr(result).to_str().unwrap_or("") }
             }
         }
+    }
+    #[doc = r" Copy native text into `destination`, reusing its allocation."]
+    #[doc = r" The String grows if needed. Null or invalid UTF-8 text becomes empty."]
+    #[inline]
+    pub fn get_sender_idle_strategy_init_args_into(&self, destination: &mut String) {
+        let result = unsafe { aeron_driver_context_get_sender_idle_strategy_init_args(self.get_inner()) };
+        unsafe { copy_native_text(result, destination) };
     }
     #[doc = r" Copy the native text into an owned string. This allocates for nonempty text."]
     #[inline]
@@ -26533,6 +26646,13 @@ impl<S: ResourceStorage<aeron_driver_context_t>> AeronDriverContext<S> {
             }
         }
     }
+    #[doc = r" Copy native text into `destination`, reusing its allocation."]
+    #[doc = r" The String grows if needed. Null or invalid UTF-8 text becomes empty."]
+    #[inline]
+    pub fn get_conductor_idle_strategy_init_args_into(&self, destination: &mut String) {
+        let result = unsafe { aeron_driver_context_get_conductor_idle_strategy_init_args(self.get_inner()) };
+        unsafe { copy_native_text(result, destination) };
+    }
     #[doc = r" Copy the native text into an owned string. This allocates for nonempty text."]
     #[inline]
     #[must_use]
@@ -26592,6 +26712,13 @@ impl<S: ResourceStorage<aeron_driver_context_t>> AeronDriverContext<S> {
                 unsafe { std::ffi::CStr::from_ptr(result).to_str().unwrap_or("") }
             }
         }
+    }
+    #[doc = r" Copy native text into `destination`, reusing its allocation."]
+    #[doc = r" The String grows if needed. Null or invalid UTF-8 text becomes empty."]
+    #[inline]
+    pub fn get_receiver_idle_strategy_init_args_into(&self, destination: &mut String) {
+        let result = unsafe { aeron_driver_context_get_receiver_idle_strategy_init_args(self.get_inner()) };
+        unsafe { copy_native_text(result, destination) };
     }
     #[doc = r" Copy the native text into an owned string. This allocates for nonempty text."]
     #[inline]
@@ -26654,6 +26781,13 @@ impl<S: ResourceStorage<aeron_driver_context_t>> AeronDriverContext<S> {
             }
         }
     }
+    #[doc = r" Copy native text into `destination`, reusing its allocation."]
+    #[doc = r" The String grows if needed. Null or invalid UTF-8 text becomes empty."]
+    #[inline]
+    pub fn get_sharednetwork_idle_strategy_init_args_into(&self, destination: &mut String) {
+        let result = unsafe { aeron_driver_context_get_sharednetwork_idle_strategy_init_args(self.get_inner()) };
+        unsafe { copy_native_text(result, destination) };
+    }
     #[doc = r" Copy the native text into an owned string. This allocates for nonempty text."]
     #[inline]
     #[must_use]
@@ -26714,6 +26848,13 @@ impl<S: ResourceStorage<aeron_driver_context_t>> AeronDriverContext<S> {
             }
         }
     }
+    #[doc = r" Copy native text into `destination`, reusing its allocation."]
+    #[doc = r" The String grows if needed. Null or invalid UTF-8 text becomes empty."]
+    #[inline]
+    pub fn get_shared_idle_strategy_init_args_into(&self, destination: &mut String) {
+        let result = unsafe { aeron_driver_context_get_shared_idle_strategy_init_args(self.get_inner()) };
+        unsafe { copy_native_text(result, destination) };
+    }
     #[doc = r" Copy the native text into an owned string. This allocates for nonempty text."]
     #[inline]
     #[must_use]
@@ -26773,6 +26914,13 @@ impl<S: ResourceStorage<aeron_driver_context_t>> AeronDriverContext<S> {
                 unsafe { std::ffi::CStr::from_ptr(result).to_str().unwrap_or("") }
             }
         }
+    }
+    #[doc = r" Copy native text into `destination`, reusing its allocation."]
+    #[doc = r" The String grows if needed. Null or invalid UTF-8 text becomes empty."]
+    #[inline]
+    pub fn get_native_resource_agent_idle_strategy_into(&self, destination: &mut String) {
+        let result = unsafe { aeron_driver_context_get_native_resource_agent_idle_strategy(self.get_inner()) };
+        unsafe { copy_native_text(result, destination) };
     }
     #[doc = r" Copy the native text into an owned string. This allocates for nonempty text."]
     #[inline]
@@ -26840,6 +26988,14 @@ impl<S: ResourceStorage<aeron_driver_context_t>> AeronDriverContext<S> {
             }
         }
     }
+    #[doc = r" Copy native text into `destination`, reusing its allocation."]
+    #[doc = r" The String grows if needed. Null or invalid UTF-8 text becomes empty."]
+    #[inline]
+    pub fn get_native_resource_agent_idle_strategy_init_args_into(&self, destination: &mut String) {
+        let result =
+            unsafe { aeron_driver_context_get_native_resource_agent_idle_strategy_init_args(self.get_inner()) };
+        unsafe { copy_native_text(result, destination) };
+    }
     #[doc = r" Copy the native text into an owned string. This allocates for nonempty text."]
     #[inline]
     #[must_use]
@@ -26901,7 +27057,7 @@ impl<S: ResourceStorage<aeron_driver_context_t>> AeronDriverContext<S> {
             if result >= 0 {
                 if let Some(__handler) = &value {
                     if let Some(__inner) = self.inner.as_owned() {
-                        __inner.add_dependency(__handler.clone());
+                        __inner.add_shared_handler_dependency(__handler.clone());
                     }
                 }
             }
@@ -27218,7 +27374,7 @@ impl<S: ResourceStorage<aeron_driver_context_t>> AeronDriverContext<S> {
             if result >= 0 {
                 if let Some(__handler) = &value {
                     if let Some(__inner) = self.inner.as_owned() {
-                        __inner.add_dependency(__handler.clone());
+                        __inner.add_shared_handler_dependency(__handler.clone());
                     }
                 }
             }
@@ -27318,7 +27474,7 @@ impl<S: ResourceStorage<aeron_driver_context_t>> AeronDriverContext<S> {
             if result >= 0 {
                 if let Some(__handler) = &value {
                     if let Some(__inner) = self.inner.as_owned() {
-                        __inner.add_dependency(__handler.clone());
+                        __inner.add_shared_handler_dependency(__handler.clone());
                     }
                 }
             }
@@ -28416,6 +28572,13 @@ impl<S: ResourceStorage<aeron_driver_context_t>> AeronDriverContext<S> {
             }
         }
     }
+    #[doc = r" Copy native text into `destination`, reusing its allocation."]
+    #[doc = r" The String grows if needed. Null or invalid UTF-8 text becomes empty."]
+    #[inline]
+    pub fn get_resolver_name_into(&self, destination: &mut String) {
+        let result = unsafe { aeron_driver_context_get_resolver_name(self.get_inner()) };
+        unsafe { copy_native_text(result, destination) };
+    }
     #[doc = r" Copy the native text into an owned string. This allocates for nonempty text."]
     #[inline]
     #[must_use]
@@ -28476,6 +28639,13 @@ impl<S: ResourceStorage<aeron_driver_context_t>> AeronDriverContext<S> {
             }
         }
     }
+    #[doc = r" Copy native text into `destination`, reusing its allocation."]
+    #[doc = r" The String grows if needed. Null or invalid UTF-8 text becomes empty."]
+    #[inline]
+    pub fn get_resolver_interface_into(&self, destination: &mut String) {
+        let result = unsafe { aeron_driver_context_get_resolver_interface(self.get_inner()) };
+        unsafe { copy_native_text(result, destination) };
+    }
     #[doc = r" Copy the native text into an owned string. This allocates for nonempty text."]
     #[inline]
     #[must_use]
@@ -28535,6 +28705,13 @@ impl<S: ResourceStorage<aeron_driver_context_t>> AeronDriverContext<S> {
                 unsafe { std::ffi::CStr::from_ptr(result).to_str().unwrap_or("") }
             }
         }
+    }
+    #[doc = r" Copy native text into `destination`, reusing its allocation."]
+    #[doc = r" The String grows if needed. Null or invalid UTF-8 text becomes empty."]
+    #[inline]
+    pub fn get_resolver_bootstrap_neighbor_into(&self, destination: &mut String) {
+        let result = unsafe { aeron_driver_context_get_resolver_bootstrap_neighbor(self.get_inner()) };
+        unsafe { copy_native_text(result, destination) };
     }
     #[doc = r" Copy the native text into an owned string. This allocates for nonempty text."]
     #[inline]
@@ -28640,6 +28817,13 @@ impl<S: ResourceStorage<aeron_driver_context_t>> AeronDriverContext<S> {
                 unsafe { std::ffi::CStr::from_ptr(result).to_str().unwrap_or("") }
             }
         }
+    }
+    #[doc = r" Copy native text into `destination`, reusing its allocation."]
+    #[doc = r" The String grows if needed. Null or invalid UTF-8 text becomes empty."]
+    #[inline]
+    pub fn get_name_resolver_init_args_into(&self, destination: &mut String) {
+        let result = unsafe { aeron_driver_context_get_name_resolver_init_args(self.get_inner()) };
+        unsafe { copy_native_text(result, destination) };
     }
     #[doc = r" Copy the native text into an owned string. This allocates for nonempty text."]
     #[inline]
@@ -30236,7 +30420,7 @@ impl<S: ResourceStorage<aeron_driver_context_t>> AeronDriverContext<S> {
             if result >= 0 {
                 if let Some(__handler) = &func {
                     if let Some(__inner) = self.inner.as_owned() {
-                        __inner.add_dependency(__handler.clone());
+                        __inner.add_shared_handler_dependency(__handler.clone());
                     }
                 }
             }
@@ -30304,7 +30488,7 @@ impl<S: ResourceStorage<aeron_driver_context_t>> AeronDriverContext<S> {
             if result >= 0 {
                 if let Some(__handler) = &func {
                     if let Some(__inner) = self.inner.as_owned() {
-                        __inner.add_dependency(__handler.clone());
+                        __inner.add_shared_handler_dependency(__handler.clone());
                     }
                 }
             }
@@ -30932,23 +31116,14 @@ impl AeronDriverManagedResource<CResource<aeron_driver_managed_resource_t>> {
             unsafe extern "C" fn(arg1: aeron_driver_managed_resource_event_t, arg2: *mut ::std::os::raw::c_void),
         >,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_driver_managed_resource_t>::new(
-            move |ctx_field| {
-                let inst = aeron_driver_managed_resource_t {
-                    registration_id: registration_id.into(),
-                    time_of_last_state_change_ns: time_of_last_state_change_ns.into(),
-                    clientd: clientd.into(),
-                    handle_event: handle_event.into(),
-                };
-                let inner_ptr: *mut aeron_driver_managed_resource_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_driver_managed_resource_t {
+            registration_id: registration_id.into(),
+            time_of_last_state_change_ns: time_of_last_state_change_ns.into(),
+            clientd: clientd.into(),
+            handle_event: handle_event.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -30958,24 +31133,14 @@ impl AeronDriverManagedResource<CResource<aeron_driver_managed_resource_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_driver_managed_resource_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_driver_managed_resource_t)
-                );
-                let inst: aeron_driver_managed_resource_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_driver_managed_resource_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_driver_managed_resource_t)
+        );
+        let value: aeron_driver_managed_resource_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -31206,21 +31371,12 @@ impl AeronDriverNativeResourceAgentCommandResult<CResource<aeron_driver_native_r
         state: aeron_driver_native_resource_agent_command_state_t,
         payload: aeron_driver_native_resource_agent_command_result_stct__bindgen_ty_1,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_driver_native_resource_agent_command_result_t>::new(
-            move |ctx_field| {
-                let inst = aeron_driver_native_resource_agent_command_result_t {
-                    state: state.into(),
-                    payload: payload.into(),
-                };
-                let inner_ptr: *mut aeron_driver_native_resource_agent_command_result_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_driver_native_resource_agent_command_result_t {
+            state: state.into(),
+            payload: payload.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -31230,24 +31386,14 @@ impl AeronDriverNativeResourceAgentCommandResult<CResource<aeron_driver_native_r
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_driver_native_resource_agent_command_result_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_driver_native_resource_agent_command_result_t)
-                );
-                let inst: aeron_driver_native_resource_agent_command_result_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_driver_native_resource_agent_command_result_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_driver_native_resource_agent_command_result_t)
+        );
+        let value: aeron_driver_native_resource_agent_command_result_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -31482,22 +31628,12 @@ impl
     #[doc = r" Pointer fields must refer to valid storage for every use of this struct."]
     pub unsafe fn new(mapped_raw_log: &AeronMappedRawLog, log_file_name: &std::ffi::CStr) -> Result<Self, AeronCError> {
         let mapped_raw_log_copy = mapped_raw_log;
-        let r_constructor = ManagedCResource::<aeron_driver_native_resource_agent_proxy_cmd_free_log_buffer_t>::new(
-            move |ctx_field| {
-                let inst = aeron_driver_native_resource_agent_proxy_cmd_free_log_buffer_t {
-                    mapped_raw_log: mapped_raw_log.into(),
-                    log_file_name: log_file_name.as_ptr(),
-                };
-                let inner_ptr: *mut aeron_driver_native_resource_agent_proxy_cmd_free_log_buffer_t =
-                    Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_driver_native_resource_agent_proxy_cmd_free_log_buffer_t {
+            mapped_raw_log: mapped_raw_log.into(),
+            log_file_name: log_file_name.as_ptr(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -31507,26 +31643,14 @@ impl
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_driver_native_resource_agent_proxy_cmd_free_log_buffer_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_driver_native_resource_agent_proxy_cmd_free_log_buffer_t)
-                );
-                let inst: aeron_driver_native_resource_agent_proxy_cmd_free_log_buffer_t =
-                    unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_driver_native_resource_agent_proxy_cmd_free_log_buffer_t =
-                    Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_driver_native_resource_agent_proxy_cmd_free_log_buffer_t)
+        );
+        let value: aeron_driver_native_resource_agent_proxy_cmd_free_log_buffer_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -31798,24 +31922,14 @@ impl
         result: &AeronDriverNativeResourceAgentCommandResult,
     ) -> Result<Self, AeronCError> {
         let result_copy = result;
-        let r_constructor = ManagedCResource::<aeron_driver_native_resource_agent_proxy_cmd_map_log_buffer_t>::new(
-            move |ctx_field| {
-                let inst = aeron_driver_native_resource_agent_proxy_cmd_map_log_buffer_t {
-                    log_file_name: log_file_name.as_ptr() as *const _,
-                    term_length: log_file_name.len() as _,
-                    is_sparse: is_sparse.into(),
-                    result: result.into(),
-                };
-                let inner_ptr: *mut aeron_driver_native_resource_agent_proxy_cmd_map_log_buffer_t =
-                    Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_driver_native_resource_agent_proxy_cmd_map_log_buffer_t {
+            log_file_name: log_file_name.as_ptr() as *const _,
+            term_length: log_file_name.len() as _,
+            is_sparse: is_sparse.into(),
+            result: result.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -31825,25 +31939,14 @@ impl
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_driver_native_resource_agent_proxy_cmd_map_log_buffer_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_driver_native_resource_agent_proxy_cmd_map_log_buffer_t)
-                );
-                let inst: aeron_driver_native_resource_agent_proxy_cmd_map_log_buffer_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_driver_native_resource_agent_proxy_cmd_map_log_buffer_t =
-                    Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_driver_native_resource_agent_proxy_cmd_map_log_buffer_t)
+        );
+        let value: aeron_driver_native_resource_agent_proxy_cmd_map_log_buffer_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -32124,22 +32227,12 @@ impl
     ) -> Result<Self, AeronCError> {
         let async_parse_copy = async_parse;
         let result_copy = result;
-        let r_constructor = ManagedCResource::<aeron_driver_native_resource_agent_proxy_cmd_parse_channel_t>::new(
-            move |ctx_field| {
-                let inst = aeron_driver_native_resource_agent_proxy_cmd_parse_channel_t {
-                    async_parse: async_parse.into(),
-                    result: result.into(),
-                };
-                let inner_ptr: *mut aeron_driver_native_resource_agent_proxy_cmd_parse_channel_t =
-                    Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_driver_native_resource_agent_proxy_cmd_parse_channel_t {
+            async_parse: async_parse.into(),
+            result: result.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -32149,25 +32242,14 @@ impl
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_driver_native_resource_agent_proxy_cmd_parse_channel_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_driver_native_resource_agent_proxy_cmd_parse_channel_t)
-                );
-                let inst: aeron_driver_native_resource_agent_proxy_cmd_parse_channel_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_driver_native_resource_agent_proxy_cmd_parse_channel_t =
-                    Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_driver_native_resource_agent_proxy_cmd_parse_channel_t)
+        );
+        let value: aeron_driver_native_resource_agent_proxy_cmd_parse_channel_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -32442,22 +32524,12 @@ impl
         result: &AeronDriverNativeResourceAgentCommandResult,
     ) -> Result<Self, AeronCError> {
         let result_copy = result;
-        let r_constructor = ManagedCResource::<aeron_driver_native_resource_agent_proxy_cmd_resolve_address_t>::new(
-            move |ctx_field| {
-                let inst = aeron_driver_native_resource_agent_proxy_cmd_resolve_address_t {
-                    address_resolution_params: address_resolution_params.into(),
-                    result: result.into(),
-                };
-                let inner_ptr: *mut aeron_driver_native_resource_agent_proxy_cmd_resolve_address_t =
-                    Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_driver_native_resource_agent_proxy_cmd_resolve_address_t {
+            address_resolution_params: address_resolution_params.into(),
+            result: result.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -32467,26 +32539,14 @@ impl
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_driver_native_resource_agent_proxy_cmd_resolve_address_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_driver_native_resource_agent_proxy_cmd_resolve_address_t)
-                );
-                let inst: aeron_driver_native_resource_agent_proxy_cmd_resolve_address_t =
-                    unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_driver_native_resource_agent_proxy_cmd_resolve_address_t =
-                    Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_driver_native_resource_agent_proxy_cmd_resolve_address_t)
+        );
+        let value: aeron_driver_native_resource_agent_proxy_cmd_resolve_address_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -32739,22 +32799,13 @@ impl AeronDriverNativeResourceAgentProxy<CResource<aeron_driver_native_resource_
     ) -> Result<Self, AeronCError> {
         let native_resource_agent_copy = native_resource_agent;
         let command_queue_copy = command_queue;
-        let r_constructor = ManagedCResource::<aeron_driver_native_resource_agent_proxy_t>::new(
-            move |ctx_field| {
-                let inst = aeron_driver_native_resource_agent_proxy_t {
-                    native_resource_agent: native_resource_agent.into(),
-                    fail_counter: fail_counter as *mut _,
-                    command_queue: command_queue.into(),
-                };
-                let inner_ptr: *mut aeron_driver_native_resource_agent_proxy_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_driver_native_resource_agent_proxy_t {
+            native_resource_agent: native_resource_agent.into(),
+            fail_counter: fail_counter as *mut _,
+            command_queue: command_queue.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -32764,24 +32815,14 @@ impl AeronDriverNativeResourceAgentProxy<CResource<aeron_driver_native_resource_
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_driver_native_resource_agent_proxy_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_driver_native_resource_agent_proxy_t)
-                );
-                let inst: aeron_driver_native_resource_agent_proxy_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_driver_native_resource_agent_proxy_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_driver_native_resource_agent_proxy_t)
+        );
+        let value: aeron_driver_native_resource_agent_proxy_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -33180,23 +33221,14 @@ impl AeronDriverNativeResourceAgent<CResource<aeron_driver_native_resource_agent
         log_buffers_queue: AeronDeque<Inline<aeron_deque_t>>,
     ) -> Result<Self, AeronCError> {
         let context_copy = context;
-        let r_constructor = ManagedCResource::<aeron_driver_native_resource_agent_t>::new(
-            move |ctx_field| {
-                let inst = aeron_driver_native_resource_agent_t {
-                    native_resource_agent_proxy: native_resource_agent_proxy.into(),
-                    context: context.into(),
-                    name_resolver: name_resolver.into(),
-                    log_buffers_queue: log_buffers_queue.into(),
-                };
-                let inner_ptr: *mut aeron_driver_native_resource_agent_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_driver_native_resource_agent_t {
+            native_resource_agent_proxy: native_resource_agent_proxy.into(),
+            context: context.into(),
+            name_resolver: name_resolver.into(),
+            log_buffers_queue: log_buffers_queue.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -33206,24 +33238,14 @@ impl AeronDriverNativeResourceAgent<CResource<aeron_driver_native_resource_agent
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_driver_native_resource_agent_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_driver_native_resource_agent_t)
-                );
-                let inst: aeron_driver_native_resource_agent_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_driver_native_resource_agent_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_driver_native_resource_agent_t)
+        );
+        let value: aeron_driver_native_resource_agent_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -33671,18 +33693,9 @@ impl AeronDriverReceiverImageEntry<CResource<aeron_driver_receiver_image_entry_t
     #[doc = r" Pointer fields must refer to valid storage for every use of this struct."]
     pub unsafe fn new(image: &AeronPublicationImage) -> Result<Self, AeronCError> {
         let image_copy = image;
-        let r_constructor = ManagedCResource::<aeron_driver_receiver_image_entry_t>::new(
-            move |ctx_field| {
-                let inst = aeron_driver_receiver_image_entry_t { image: image.into() };
-                let inner_ptr: *mut aeron_driver_receiver_image_entry_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_driver_receiver_image_entry_t { image: image.into() };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -33692,24 +33705,14 @@ impl AeronDriverReceiverImageEntry<CResource<aeron_driver_receiver_image_entry_t
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_driver_receiver_image_entry_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_driver_receiver_image_entry_t)
-                );
-                let inst: aeron_driver_receiver_image_entry_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_driver_receiver_image_entry_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_driver_receiver_image_entry_t)
+        );
+        let value: aeron_driver_receiver_image_entry_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -33947,26 +33950,17 @@ impl AeronDriverReceiverPendingSetupEntry<CResource<aeron_driver_receiver_pendin
     ) -> Result<Self, AeronCError> {
         let endpoint_copy = endpoint;
         let destination_copy = destination;
-        let r_constructor = ManagedCResource::<aeron_driver_receiver_pending_setup_entry_t>::new(
-            move |ctx_field| {
-                let inst = aeron_driver_receiver_pending_setup_entry_t {
-                    is_periodic: is_periodic.into(),
-                    session_id: session_id.into(),
-                    stream_id: stream_id.into(),
-                    endpoint: endpoint.into(),
-                    destination: destination.into(),
-                    time_of_status_message_ns: time_of_status_message_ns.into(),
-                    control_addr: control_addr.into(),
-                };
-                let inner_ptr: *mut aeron_driver_receiver_pending_setup_entry_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_driver_receiver_pending_setup_entry_t {
+            is_periodic: is_periodic.into(),
+            session_id: session_id.into(),
+            stream_id: stream_id.into(),
+            endpoint: endpoint.into(),
+            destination: destination.into(),
+            time_of_status_message_ns: time_of_status_message_ns.into(),
+            control_addr: control_addr.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -33976,24 +33970,14 @@ impl AeronDriverReceiverPendingSetupEntry<CResource<aeron_driver_receiver_pendin
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_driver_receiver_pending_setup_entry_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_driver_receiver_pending_setup_entry_t)
-                );
-                let inst: aeron_driver_receiver_pending_setup_entry_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_driver_receiver_pending_setup_entry_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_driver_receiver_pending_setup_entry_t)
+        );
+        let value: aeron_driver_receiver_pending_setup_entry_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -34252,24 +34236,14 @@ impl AeronDriverReceiverProxy<CResource<aeron_driver_receiver_proxy_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_driver_receiver_proxy_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_driver_receiver_proxy_t)
-                );
-                let inst: aeron_driver_receiver_proxy_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_driver_receiver_proxy_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_driver_receiver_proxy_t)
+        );
+        let value: aeron_driver_receiver_proxy_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -34914,38 +34888,29 @@ impl AeronDriverReceiver<CResource<aeron_driver_receiver_t>> {
     ) -> Result<Self, AeronCError> {
         let context_copy = context;
         let error_log_copy = error_log;
-        let r_constructor = ManagedCResource::<aeron_driver_receiver_t>::new(
-            move |ctx_field| {
-                let inst = aeron_driver_receiver_t {
-                    receiver_proxy: receiver_proxy.into(),
-                    poller: poller.into(),
-                    recv_buffers: recv_buffers.into(),
-                    images: images.into(),
-                    pending_setups: pending_setups.into(),
-                    data_paths: data_paths.into(),
-                    context: context.into(),
-                    poller_poll_func: poller_poll_func.into(),
-                    recvmmsg_func: recvmmsg_func.into(),
-                    error_log: error_log.into(),
-                    re_resolution_deadline_ns: re_resolution_deadline_ns.into(),
-                    slow_tick_work_deadline_ns: slow_tick_work_deadline_ns.into(),
-                    status_message_send_timeout_ns: status_message_send_timeout_ns.into(),
-                    duty_cycle_counter: duty_cycle_counter.into(),
-                    duty_cycle_ratio: duty_cycle_ratio.into(),
-                    errors_counter: errors_counter as *mut _,
-                    invalid_frames_counter: invalid_frames_counter as *mut _,
-                    total_bytes_received_counter: total_bytes_received_counter as *mut _,
-                    resolution_changes_counter: resolution_changes_counter as *mut _,
-                };
-                let inner_ptr: *mut aeron_driver_receiver_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_driver_receiver_t {
+            receiver_proxy: receiver_proxy.into(),
+            poller: poller.into(),
+            recv_buffers: recv_buffers.into(),
+            images: images.into(),
+            pending_setups: pending_setups.into(),
+            data_paths: data_paths.into(),
+            context: context.into(),
+            poller_poll_func: poller_poll_func.into(),
+            recvmmsg_func: recvmmsg_func.into(),
+            error_log: error_log.into(),
+            re_resolution_deadline_ns: re_resolution_deadline_ns.into(),
+            slow_tick_work_deadline_ns: slow_tick_work_deadline_ns.into(),
+            status_message_send_timeout_ns: status_message_send_timeout_ns.into(),
+            duty_cycle_counter: duty_cycle_counter.into(),
+            duty_cycle_ratio: duty_cycle_ratio.into(),
+            errors_counter: errors_counter as *mut _,
+            invalid_frames_counter: invalid_frames_counter as *mut _,
+            total_bytes_received_counter: total_bytes_received_counter as *mut _,
+            resolution_changes_counter: resolution_changes_counter as *mut _,
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -34955,24 +34920,14 @@ impl AeronDriverReceiver<CResource<aeron_driver_receiver_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_driver_receiver_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_driver_receiver_t)
-                );
-                let inst: aeron_driver_receiver_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_driver_receiver_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_driver_receiver_t)
+        );
+        let value: aeron_driver_receiver_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -35769,20 +35724,11 @@ impl AeronDriverSenderNetworkPublicationEntry<CResource<aeron_driver_sender_netw
     #[doc = r" Pointer fields must refer to valid storage for every use of this struct."]
     pub unsafe fn new(publication: &AeronNetworkPublication) -> Result<Self, AeronCError> {
         let publication_copy = publication;
-        let r_constructor = ManagedCResource::<aeron_driver_sender_network_publication_entry_t>::new(
-            move |ctx_field| {
-                let inst = aeron_driver_sender_network_publication_entry_t {
-                    publication: publication.into(),
-                };
-                let inner_ptr: *mut aeron_driver_sender_network_publication_entry_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_driver_sender_network_publication_entry_t {
+            publication: publication.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -35792,24 +35738,14 @@ impl AeronDriverSenderNetworkPublicationEntry<CResource<aeron_driver_sender_netw
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_driver_sender_network_publication_entry_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_driver_sender_network_publication_entry_t)
-                );
-                let inst: aeron_driver_sender_network_publication_entry_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_driver_sender_network_publication_entry_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_driver_sender_network_publication_entry_t)
+        );
+        let value: aeron_driver_sender_network_publication_entry_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -36030,23 +35966,14 @@ impl AeronDriverSenderProxy<CResource<aeron_driver_sender_proxy_t>> {
     ) -> Result<Self, AeronCError> {
         let sender_copy = sender;
         let command_queue_copy = command_queue;
-        let r_constructor = ManagedCResource::<aeron_driver_sender_proxy_t>::new(
-            move |ctx_field| {
-                let inst = aeron_driver_sender_proxy_t {
-                    sender: sender.into(),
-                    log: log.into(),
-                    command_queue: command_queue.into(),
-                    fail_counter: fail_counter as *mut _,
-                };
-                let inner_ptr: *mut aeron_driver_sender_proxy_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_driver_sender_proxy_t {
+            sender: sender.into(),
+            log: log.into(),
+            command_queue: command_queue.into(),
+            fail_counter: fail_counter as *mut _,
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -36056,24 +35983,14 @@ impl AeronDriverSenderProxy<CResource<aeron_driver_sender_proxy_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_driver_sender_proxy_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_driver_sender_proxy_t)
-                );
-                let inst: aeron_driver_sender_proxy_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_driver_sender_proxy_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_driver_sender_proxy_t)
+        );
+        let value: aeron_driver_sender_proxy_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -36536,45 +36453,36 @@ impl AeronDriverSender<CResource<aeron_driver_sender_t>> {
     ) -> Result<Self, AeronCError> {
         let context_copy = context;
         let error_log_copy = error_log;
-        let r_constructor = ManagedCResource::<aeron_driver_sender_t>::new(
-            move |ctx_field| {
-                let inst = aeron_driver_sender_t {
-                    sender_proxy: sender_proxy.into(),
-                    poller: poller.into(),
-                    network_publications: network_publications.into(),
-                    recv_buffers: recv_buffers.into(),
-                    control_msgvec: control_msgvec.into(),
-                    data_paths: data_paths.into(),
-                    total_bytes_sent_counter: total_bytes_sent_counter as *mut _,
-                    errors_counter: errors_counter as *mut _,
-                    invalid_frames_counter: invalid_frames_counter as *mut _,
-                    status_messages_received_counter: status_messages_received_counter as *mut _,
-                    status_messages_rejected_counter: status_messages_rejected_counter as *mut _,
-                    nak_messages_received_counter: nak_messages_received_counter as *mut _,
-                    error_messages_received_counter: error_messages_received_counter as *mut _,
-                    resolution_changes_counter: resolution_changes_counter as *mut _,
-                    short_sends_counter: short_sends_counter as *mut _,
-                    context: context.into(),
-                    poller_poll_func: poller_poll_func.into(),
-                    recvmmsg_func: recvmmsg_func.into(),
-                    error_log: error_log.into(),
-                    status_message_read_timeout_ns: status_message_read_timeout_ns.into(),
-                    control_poll_timeout_ns: control_poll_timeout_ns.into(),
-                    re_resolution_deadline_ns: re_resolution_deadline_ns.into(),
-                    round_robin_index: round_robin_index.into(),
-                    duty_cycle_counter: duty_cycle_counter.into(),
-                    duty_cycle_ratio: duty_cycle_ratio.into(),
-                    padding: padding.into(),
-                };
-                let inner_ptr: *mut aeron_driver_sender_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_driver_sender_t {
+            sender_proxy: sender_proxy.into(),
+            poller: poller.into(),
+            network_publications: network_publications.into(),
+            recv_buffers: recv_buffers.into(),
+            control_msgvec: control_msgvec.into(),
+            data_paths: data_paths.into(),
+            total_bytes_sent_counter: total_bytes_sent_counter as *mut _,
+            errors_counter: errors_counter as *mut _,
+            invalid_frames_counter: invalid_frames_counter as *mut _,
+            status_messages_received_counter: status_messages_received_counter as *mut _,
+            status_messages_rejected_counter: status_messages_rejected_counter as *mut _,
+            nak_messages_received_counter: nak_messages_received_counter as *mut _,
+            error_messages_received_counter: error_messages_received_counter as *mut _,
+            resolution_changes_counter: resolution_changes_counter as *mut _,
+            short_sends_counter: short_sends_counter as *mut _,
+            context: context.into(),
+            poller_poll_func: poller_poll_func.into(),
+            recvmmsg_func: recvmmsg_func.into(),
+            error_log: error_log.into(),
+            status_message_read_timeout_ns: status_message_read_timeout_ns.into(),
+            control_poll_timeout_ns: control_poll_timeout_ns.into(),
+            re_resolution_deadline_ns: re_resolution_deadline_ns.into(),
+            round_robin_index: round_robin_index.into(),
+            duty_cycle_counter: duty_cycle_counter.into(),
+            duty_cycle_ratio: duty_cycle_ratio.into(),
+            padding: padding.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -36584,24 +36492,14 @@ impl AeronDriverSender<CResource<aeron_driver_sender_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_driver_sender_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_driver_sender_t)
-                );
-                let inst: aeron_driver_sender_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_driver_sender_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_driver_sender_t)
+        );
+        let value: aeron_driver_sender_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -37894,67 +37792,48 @@ impl AeronDriverUriPublicationParams<CResource<aeron_driver_uri_publication_para
         publication_window_length: i32,
         is_response: bool,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_driver_uri_publication_params_t>::new(
-            move |ctx_field| {
-                let inst = aeron_driver_uri_publication_params_t {
-                    has_position: has_position.into(),
-                    is_sparse: is_sparse.into(),
-                    signal_eos: signal_eos.into(),
-                    spies_simulate_connection: spies_simulate_connection.into(),
-                    has_mtu_length: has_mtu_length.into(),
-                    mtu_length: mtu_length.into(),
-                    has_term_length: has_term_length.into(),
-                    term_length: term_length.into(),
-                    term_offset: term_offset.into(),
-                    initial_term_id: initial_term_id.into(),
-                    term_id: term_id.into(),
-                    linger_timeout_ns: linger_timeout_ns.into(),
-                    untethered_window_limit_timeout_ns: untethered_window_limit_timeout_ns.into(),
-                    untethered_linger_timeout_ns: untethered_linger_timeout_ns.into(),
-                    untethered_resting_timeout_ns: untethered_resting_timeout_ns.into(),
-                    has_session_id: has_session_id.into(),
-                    session_id: session_id.into(),
-                    entity_tag: entity_tag.into(),
-                    response_correlation_id: response_correlation_id.into(),
-                    has_max_resend: has_max_resend.into(),
-                    max_resend: max_resend.into(),
-                    has_publication_window_length: has_publication_window_length.into(),
-                    publication_window_length: publication_window_length.into(),
-                    is_response: is_response.into(),
-                };
-                let inner_ptr: *mut aeron_driver_uri_publication_params_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_driver_uri_publication_params_t {
+            has_position: has_position.into(),
+            is_sparse: is_sparse.into(),
+            signal_eos: signal_eos.into(),
+            spies_simulate_connection: spies_simulate_connection.into(),
+            has_mtu_length: has_mtu_length.into(),
+            mtu_length: mtu_length.into(),
+            has_term_length: has_term_length.into(),
+            term_length: term_length.into(),
+            term_offset: term_offset.into(),
+            initial_term_id: initial_term_id.into(),
+            term_id: term_id.into(),
+            linger_timeout_ns: linger_timeout_ns.into(),
+            untethered_window_limit_timeout_ns: untethered_window_limit_timeout_ns.into(),
+            untethered_linger_timeout_ns: untethered_linger_timeout_ns.into(),
+            untethered_resting_timeout_ns: untethered_resting_timeout_ns.into(),
+            has_session_id: has_session_id.into(),
+            session_id: session_id.into(),
+            entity_tag: entity_tag.into(),
+            response_correlation_id: response_correlation_id.into(),
+            has_max_resend: has_max_resend.into(),
+            max_resend: max_resend.into(),
+            has_publication_window_length: has_publication_window_length.into(),
+            publication_window_length: publication_window_length.into(),
+            is_response: is_response.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_driver_uri_publication_params_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_driver_uri_publication_params_t)
-                );
-                let inst: aeron_driver_uri_publication_params_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_driver_uri_publication_params_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_driver_uri_publication_params_t)
+        );
+        let value: aeron_driver_uri_publication_params_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -38340,55 +38219,36 @@ impl AeronDriverUriSubscriptionParams<CResource<aeron_driver_uri_subscription_pa
         untethered_linger_timeout_ns: i64,
         untethered_resting_timeout_ns: u64,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_driver_uri_subscription_params_t>::new(
-            move |ctx_field| {
-                let inst = aeron_driver_uri_subscription_params_t {
-                    is_reliable: is_reliable.into(),
-                    is_sparse: is_sparse.into(),
-                    is_tether: is_tether.into(),
-                    is_rejoin: is_rejoin.into(),
-                    has_session_id: has_session_id.into(),
-                    is_response: is_response.into(),
-                    group: group.into(),
-                    session_id: session_id.into(),
-                    initial_window_length: initial_window_length.into(),
-                    untethered_window_limit_timeout_ns: untethered_window_limit_timeout_ns.into(),
-                    untethered_linger_timeout_ns: untethered_linger_timeout_ns.into(),
-                    untethered_resting_timeout_ns: untethered_resting_timeout_ns.into(),
-                };
-                let inner_ptr: *mut aeron_driver_uri_subscription_params_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_driver_uri_subscription_params_t {
+            is_reliable: is_reliable.into(),
+            is_sparse: is_sparse.into(),
+            is_tether: is_tether.into(),
+            is_rejoin: is_rejoin.into(),
+            has_session_id: has_session_id.into(),
+            is_response: is_response.into(),
+            group: group.into(),
+            session_id: session_id.into(),
+            initial_window_length: initial_window_length.into(),
+            untethered_window_limit_timeout_ns: untethered_window_limit_timeout_ns.into(),
+            untethered_linger_timeout_ns: untethered_linger_timeout_ns.into(),
+            untethered_resting_timeout_ns: untethered_resting_timeout_ns.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_driver_uri_subscription_params_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_driver_uri_subscription_params_t)
-                );
-                let inst: aeron_driver_uri_subscription_params_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_driver_uri_subscription_params_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_driver_uri_subscription_params_t)
+        );
+        let value: aeron_driver_uri_subscription_params_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -38651,26 +38511,17 @@ impl AeronDutyCycleStallTracker<CResource<aeron_duty_cycle_stall_tracker_t>> {
         max_cycle_time_counter: &mut i64,
         cycle_time_threshold_exceeded_counter: &mut i64,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_duty_cycle_stall_tracker_t>::new(
-            move |ctx_field| {
-                let inst = aeron_duty_cycle_stall_tracker_t {
-                    tracker: tracker.into(),
-                    lhs_padding: lhs_padding.into(),
-                    last_time_of_update_ns: last_time_of_update_ns.into(),
-                    rhs_padding: rhs_padding.into(),
-                    cycle_threshold_ns: cycle_threshold_ns.into(),
-                    max_cycle_time_counter: max_cycle_time_counter as *mut _,
-                    cycle_time_threshold_exceeded_counter: cycle_time_threshold_exceeded_counter as *mut _,
-                };
-                let inner_ptr: *mut aeron_duty_cycle_stall_tracker_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_duty_cycle_stall_tracker_t {
+            tracker: tracker.into(),
+            lhs_padding: lhs_padding.into(),
+            last_time_of_update_ns: last_time_of_update_ns.into(),
+            rhs_padding: rhs_padding.into(),
+            cycle_threshold_ns: cycle_threshold_ns.into(),
+            max_cycle_time_counter: max_cycle_time_counter as *mut _,
+            cycle_time_threshold_exceeded_counter: cycle_time_threshold_exceeded_counter as *mut _,
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -38680,24 +38531,14 @@ impl AeronDutyCycleStallTracker<CResource<aeron_duty_cycle_stall_tracker_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_duty_cycle_stall_tracker_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_duty_cycle_stall_tracker_t)
-                );
-                let inst: aeron_duty_cycle_stall_tracker_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_duty_cycle_stall_tracker_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_duty_cycle_stall_tracker_t)
+        );
+        let value: aeron_duty_cycle_stall_tracker_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -38925,37 +38766,27 @@ impl AeronDutyCycleTracker<CResource<aeron_duty_cycle_tracker_t>> {
         update: aeron_duty_cycle_tracker_update_func_t,
         measure_and_update: Option<&Handler<AeronDutyCycleTrackerMeasureAndUpdateFuncHandlerImpl, SharedCallback>>,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_duty_cycle_tracker_t>::new(
-            move |ctx_field| {
-                let inst = aeron_duty_cycle_tracker_t {
-                    update: update.into(),
-                    measure_and_update: {
-                        let callback: aeron_duty_cycle_tracker_measure_and_update_func_t =
-                            if measure_and_update.is_none() {
-                                None
-                            } else {
-                                Some(
-                                    aeron_duty_cycle_tracker_measure_and_update_func_t_callback::<
-                                        AeronDutyCycleTrackerMeasureAndUpdateFuncHandlerImpl,
-                                        SharedCallback,
-                                    >,
-                                )
-                            };
-                        callback
-                    },
-                    state: measure_and_update
-                        .map(|m| m.as_raw())
-                        .unwrap_or_else(|| std::ptr::null_mut()),
+        let value = aeron_duty_cycle_tracker_t {
+            update: update.into(),
+            measure_and_update: {
+                let callback: aeron_duty_cycle_tracker_measure_and_update_func_t = if measure_and_update.is_none() {
+                    None
+                } else {
+                    Some(
+                        aeron_duty_cycle_tracker_measure_and_update_func_t_callback::<
+                            AeronDutyCycleTrackerMeasureAndUpdateFuncHandlerImpl,
+                            SharedCallback,
+                        >,
+                    )
                 };
-                let inner_ptr: *mut aeron_duty_cycle_tracker_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
+                callback
             },
-            None,
-            true,
-        )?;
+            state: measure_and_update
+                .map(|m| m.as_raw())
+                .unwrap_or_else(|| std::ptr::null_mut()),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         if let Some(__handler) = measure_and_update {
             if let Some(__inner) = result.inner.as_owned() {
@@ -38970,24 +38801,14 @@ impl AeronDutyCycleTracker<CResource<aeron_duty_cycle_tracker_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_duty_cycle_tracker_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_duty_cycle_tracker_t)
-                );
-                let inst: aeron_duty_cycle_tracker_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_duty_cycle_tracker_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_duty_cycle_tracker_t)
+        );
+        let value: aeron_duty_cycle_tracker_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -39192,21 +39013,12 @@ impl AeronEndOfLifeResource<CResource<aeron_end_of_life_resource_t>> {
         resource: *mut ::std::os::raw::c_void,
         free_func: aeron_end_of_life_resource_free_t,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_end_of_life_resource_t>::new(
-            move |ctx_field| {
-                let inst = aeron_end_of_life_resource_t {
-                    resource: resource.into(),
-                    free_func: free_func.into(),
-                };
-                let inner_ptr: *mut aeron_end_of_life_resource_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_end_of_life_resource_t {
+            resource: resource.into(),
+            free_func: free_func.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -39216,24 +39028,14 @@ impl AeronEndOfLifeResource<CResource<aeron_end_of_life_resource_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_end_of_life_resource_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_end_of_life_resource_t)
-                );
-                let inst: aeron_end_of_life_resource_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_end_of_life_resource_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_end_of_life_resource_t)
+        );
+        let value: aeron_end_of_life_resource_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -39443,50 +39245,31 @@ impl AeronErrorHeader<CResource<aeron_error_header_t>> {
         error_code: i32,
         error_length: i32,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_error_header_t>::new(
-            move |ctx_field| {
-                let inst = aeron_error_header_t {
-                    frame_header: frame_header.into(),
-                    session_id: session_id.into(),
-                    stream_id: stream_id.into(),
-                    receiver_id: receiver_id.into(),
-                    group_tag: group_tag.into(),
-                    error_code: error_code.into(),
-                    error_length: error_length.into(),
-                };
-                let inner_ptr: *mut aeron_error_header_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_error_header_t {
+            frame_header: frame_header.into(),
+            session_id: session_id.into(),
+            stream_id: stream_id.into(),
+            receiver_id: receiver_id.into(),
+            group_tag: group_tag.into(),
+            error_code: error_code.into(),
+            error_length: error_length.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_error_header_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_error_header_t)
-                );
-                let inst: aeron_error_header_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_error_header_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_error_header_t)
+        );
+        let value: aeron_error_header_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -39707,47 +39490,28 @@ impl AeronErrorLogEntry<CResource<aeron_error_log_entry_t>> {
         last_observation_timestamp: i64,
         first_observation_timestamp: i64,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_error_log_entry_t>::new(
-            move |ctx_field| {
-                let inst = aeron_error_log_entry_t {
-                    length: length.into(),
-                    observation_count: observation_count.into(),
-                    last_observation_timestamp: last_observation_timestamp.into(),
-                    first_observation_timestamp: first_observation_timestamp.into(),
-                };
-                let inner_ptr: *mut aeron_error_log_entry_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_error_log_entry_t {
+            length: length.into(),
+            observation_count: observation_count.into(),
+            last_observation_timestamp: last_observation_timestamp.into(),
+            first_observation_timestamp: first_observation_timestamp.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_error_log_entry_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_error_log_entry_t)
-                );
-                let inst: aeron_error_log_entry_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_error_log_entry_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_error_log_entry_t)
+        );
+        let value: aeron_error_log_entry_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -39954,46 +39718,27 @@ impl AeronErrorResponse<CResource<aeron_error_response_t>> {
         error_code: i32,
         error_message_length: i32,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_error_response_t>::new(
-            move |ctx_field| {
-                let inst = aeron_error_response_t {
-                    offending_command_correlation_id: offending_command_correlation_id.into(),
-                    error_code: error_code.into(),
-                    error_message_length: error_message_length.into(),
-                };
-                let inner_ptr: *mut aeron_error_response_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_error_response_t {
+            offending_command_correlation_id: offending_command_correlation_id.into(),
+            error_code: error_code.into(),
+            error_message_length: error_message_length.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_error_response_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_error_response_t)
-                );
-                let inst: aeron_error_response_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_error_response_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_error_response_t)
+        );
+        let value: aeron_error_response_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -40597,7 +40342,7 @@ impl<S: ResourceStorage<aeron_exclusive_publication_t>> AeronExclusivePublicatio
             if result >= 0 {
                 if let Some(__handler) = &on_close_complete {
                     if let Some(__inner) = self.inner.as_owned() {
-                        __inner.add_dependency(__handler.clone());
+                        __inner.add_shared_handler_dependency(__handler.clone());
                     }
                 }
             }
@@ -40938,22 +40683,13 @@ impl AeronFeedbackDelayGeneratorState<CResource<aeron_feedback_delay_generator_s
         optimal_delay: aeron_feedback_delay_generator_state_stct_optimal_delay_stct,
         delay_generator: aeron_feedback_delay_generator_func_t,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_feedback_delay_generator_state_t>::new(
-            move |ctx_field| {
-                let inst = aeron_feedback_delay_generator_state_t {
-                    static_delay: static_delay.into(),
-                    optimal_delay: optimal_delay.into(),
-                    delay_generator: delay_generator.into(),
-                };
-                let inner_ptr: *mut aeron_feedback_delay_generator_state_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_feedback_delay_generator_state_t {
+            static_delay: static_delay.into(),
+            optimal_delay: optimal_delay.into(),
+            delay_generator: delay_generator.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -40963,24 +40699,14 @@ impl AeronFeedbackDelayGeneratorState<CResource<aeron_feedback_delay_generator_s
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_feedback_delay_generator_state_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_feedback_delay_generator_state_t)
-                );
-                let inst: aeron_feedback_delay_generator_state_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_feedback_delay_generator_state_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_feedback_delay_generator_state_t)
+        );
+        let value: aeron_feedback_delay_generator_state_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -41250,44 +40976,25 @@ impl<S: ResourceStorage<aeron_flow_control_max_options_t>> core::fmt::Debug for 
 impl AeronFlowControlMaxOptions<CResource<aeron_flow_control_max_options_t>> {
     #[inline]
     pub fn new(multicast_flow_control_rrwm: usize) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_flow_control_max_options_t>::new(
-            move |ctx_field| {
-                let inst = aeron_flow_control_max_options_t {
-                    multicast_flow_control_rrwm: multicast_flow_control_rrwm.into(),
-                };
-                let inner_ptr: *mut aeron_flow_control_max_options_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_flow_control_max_options_t {
+            multicast_flow_control_rrwm: multicast_flow_control_rrwm.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_flow_control_max_options_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_flow_control_max_options_t)
-                );
-                let inst: aeron_flow_control_max_options_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_flow_control_max_options_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_flow_control_max_options_t)
+        );
+        let value: aeron_flow_control_max_options_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -41507,22 +41214,12 @@ impl
         name: &std::ffi::CStr,
         supplier_func: aeron_flow_control_strategy_supplier_func_t,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_flow_control_strategy_supplier_func_table_entry_t>::new(
-            move |ctx_field| {
-                let inst = aeron_flow_control_strategy_supplier_func_table_entry_t {
-                    name: name.as_ptr(),
-                    supplier_func: supplier_func.into(),
-                };
-                let inner_ptr: *mut aeron_flow_control_strategy_supplier_func_table_entry_t =
-                    Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_flow_control_strategy_supplier_func_table_entry_t {
+            name: name.as_ptr(),
+            supplier_func: supplier_func.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -41532,25 +41229,14 @@ impl
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_flow_control_strategy_supplier_func_table_entry_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_flow_control_strategy_supplier_func_table_entry_t)
-                );
-                let inst: aeron_flow_control_strategy_supplier_func_table_entry_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_flow_control_strategy_supplier_func_table_entry_t =
-                    Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_flow_control_strategy_supplier_func_table_entry_t)
+        );
+        let value: aeron_flow_control_strategy_supplier_func_table_entry_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -41774,24 +41460,14 @@ impl AeronFlowControlStrategy<CResource<aeron_flow_control_strategy_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_flow_control_strategy_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_flow_control_strategy_t)
-                );
-                let inst: aeron_flow_control_strategy_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_flow_control_strategy_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_flow_control_strategy_t)
+        );
+        let value: aeron_flow_control_strategy_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -41945,7 +41621,7 @@ impl<S: ResourceStorage<aeron_flow_control_strategy_t>> AeronFlowControlStrategy
         Ok(result)
     }
     #[inline]
-    #[doc = "NOTE: allocation friendly method, the string capacity must be set as it will truncate string to capacity it will never grow the string. So if you pass String::new() it will write 0 chars"]
+    #[doc = "Writes into the String's existing capacity. Truncates at a UTF-8 boundary and never grows the allocation."]
     pub fn aeron_tagged_flow_control_strategy_to_string_into(
         &self,
         dst_truncate_to_capacity: &mut String,
@@ -41957,7 +41633,7 @@ impl<S: ResourceStorage<aeron_flow_control_strategy_t>> AeronFlowControlStrategy
         let result = self.aeron_tagged_flow_control_strategy_to_string(&mut vec[..]);
         let len = match result {
             Ok(_) => {
-                let len = vec.iter().position(|&b| b == 0).unwrap_or(capacity);
+                let len = std::ffi::CStr::from_bytes_until_nul(vec).map_or(capacity, |text| text.to_bytes().len());
                 std::str::from_utf8(&vec[..len]).map_or_else(|e| e.valid_up_to(), |s| s.len())
             }
             Err(_) => 0,
@@ -42114,49 +41790,30 @@ impl AeronFlowControlTaggedOptions<CResource<aeron_flow_control_tagged_options_t
         group_min_size: aeron_flow_control_tagged_options_stct__bindgen_ty_3,
         multicast_flow_control_rrwm: usize,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_flow_control_tagged_options_t>::new(
-            move |ctx_field| {
-                let inst = aeron_flow_control_tagged_options_t {
-                    strategy_name_length: strategy_name_length.into(),
-                    strategy_name: strategy_name.as_ptr(),
-                    group_tag: group_tag.into(),
-                    timeout_ns: timeout_ns.into(),
-                    group_min_size: group_min_size.into(),
-                    multicast_flow_control_rrwm: multicast_flow_control_rrwm.into(),
-                };
-                let inner_ptr: *mut aeron_flow_control_tagged_options_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_flow_control_tagged_options_t {
+            strategy_name_length: strategy_name_length.into(),
+            strategy_name: strategy_name.as_ptr(),
+            group_tag: group_tag.into(),
+            timeout_ns: timeout_ns.into(),
+            group_min_size: group_min_size.into(),
+            multicast_flow_control_rrwm: multicast_flow_control_rrwm.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_flow_control_tagged_options_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_flow_control_tagged_options_t)
-                );
-                let inst: aeron_flow_control_tagged_options_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_flow_control_tagged_options_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_flow_control_tagged_options_t)
+        );
+        let value: aeron_flow_control_tagged_options_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -42394,47 +42051,28 @@ impl<S: ResourceStorage<aeron_frame_header_t>> core::fmt::Debug for AeronFrameHe
 impl AeronFrameHeader<CResource<aeron_frame_header_t>> {
     #[inline]
     pub fn new(frame_length: i32, version: i8, flags: u8, type_: i16) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_frame_header_t>::new(
-            move |ctx_field| {
-                let inst = aeron_frame_header_t {
-                    frame_length: frame_length.into(),
-                    version: version.into(),
-                    flags: flags.into(),
-                    type_: type_.into(),
-                };
-                let inner_ptr: *mut aeron_frame_header_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_frame_header_t {
+            frame_length: frame_length.into(),
+            version: version.into(),
+            flags: flags.into(),
+            type_: type_.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_frame_header_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_frame_header_t)
-                );
-                let inst: aeron_frame_header_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_frame_header_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_frame_header_t)
+        );
+        let value: aeron_frame_header_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -42652,45 +42290,26 @@ impl AeronGetNextAvailableSessionIdCommand<CResource<aeron_get_next_available_se
         correlated: AeronCorrelatedCommand<Inline<aeron_correlated_command_t>>,
         stream_id: i32,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_get_next_available_session_id_command_t>::new(
-            move |ctx_field| {
-                let inst = aeron_get_next_available_session_id_command_t {
-                    correlated: correlated.into(),
-                    stream_id: stream_id.into(),
-                };
-                let inner_ptr: *mut aeron_get_next_available_session_id_command_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_get_next_available_session_id_command_t {
+            correlated: correlated.into(),
+            stream_id: stream_id.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_get_next_available_session_id_command_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_get_next_available_session_id_command_t)
-                );
-                let inst: aeron_get_next_available_session_id_command_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_get_next_available_session_id_command_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_get_next_available_session_id_command_t)
+        );
+        let value: aeron_get_next_available_session_id_command_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -42891,21 +42510,11 @@ impl AeronHeader<CResource<aeron_header_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_header_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!("creating zeroed empty resource on heap {}", stringify!(aeron_header_t));
-                let inst: aeron_header_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_header_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!("creating zeroed empty resource on heap {}", stringify!(aeron_header_t));
+        let value: aeron_header_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -43178,52 +42787,33 @@ impl AeronHeaderValuesFrame<CResource<aeron_header_values_frame_t>> {
         term_id: i32,
         reserved_value: i64,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_header_values_frame_t>::new(
-            move |ctx_field| {
-                let inst = aeron_header_values_frame_t {
-                    frame_length: frame_length.into(),
-                    version: version.into(),
-                    flags: flags.into(),
-                    type_: type_.into(),
-                    term_offset: term_offset.into(),
-                    session_id: session_id.into(),
-                    stream_id: stream_id.into(),
-                    term_id: term_id.into(),
-                    reserved_value: reserved_value.into(),
-                };
-                let inner_ptr: *mut aeron_header_values_frame_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_header_values_frame_t {
+            frame_length: frame_length.into(),
+            version: version.into(),
+            flags: flags.into(),
+            type_: type_.into(),
+            term_offset: term_offset.into(),
+            session_id: session_id.into(),
+            stream_id: stream_id.into(),
+            term_id: term_id.into(),
+            reserved_value: reserved_value.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_header_values_frame_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_header_values_frame_t)
-                );
-                let inst: aeron_header_values_frame_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_header_values_frame_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_header_values_frame_t)
+        );
+        let value: aeron_header_values_frame_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -43403,7 +42993,7 @@ mod aeron_header_values_frame_t_allocation_tests {
 }
 unsafe impl NativeResource for aeron_header_values_t {
     type Policy = LocalResource;
-    type Pointer = CachedPointer<Self>;
+    type Pointer = CachedPointer<Self, InlineResourceValue<Self>>;
 }
 #[derive(Clone)]
 pub struct AeronHeaderValues<S: ResourceStorage<aeron_header_values_t> = CResource<aeron_header_values_t>> {
@@ -43460,46 +43050,27 @@ impl AeronHeaderValues<CResource<aeron_header_values_t>> {
         initial_term_id: i32,
         position_bits_to_shift: usize,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_header_values_t>::new(
-            move |ctx_field| {
-                let inst = aeron_header_values_t {
-                    frame: frame.into(),
-                    initial_term_id: initial_term_id.into(),
-                    position_bits_to_shift: position_bits_to_shift.into(),
-                };
-                let inner_ptr: *mut aeron_header_values_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_header_values_t {
+            frame: frame.into(),
+            initial_term_id: initial_term_id.into(),
+            position_bits_to_shift: position_bits_to_shift.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_header_values_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_header_values_t)
-                );
-                let inst: aeron_header_values_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_header_values_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_header_values_t)
+        );
+        let value: aeron_header_values_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -43704,44 +43275,25 @@ impl<S: ResourceStorage<aeron_heartbeat_timestamp_key_layout_t>> core::fmt::Debu
 impl AeronHeartbeatTimestampKeyLayout<CResource<aeron_heartbeat_timestamp_key_layout_t>> {
     #[inline]
     pub fn new(registration_id: i64) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_heartbeat_timestamp_key_layout_t>::new(
-            move |ctx_field| {
-                let inst = aeron_heartbeat_timestamp_key_layout_t {
-                    registration_id: registration_id.into(),
-                };
-                let inner_ptr: *mut aeron_heartbeat_timestamp_key_layout_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_heartbeat_timestamp_key_layout_t {
+            registration_id: registration_id.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_heartbeat_timestamp_key_layout_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_heartbeat_timestamp_key_layout_t)
-                );
-                let inst: aeron_heartbeat_timestamp_key_layout_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_heartbeat_timestamp_key_layout_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_heartbeat_timestamp_key_layout_t)
+        );
+        let value: aeron_heartbeat_timestamp_key_layout_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -43937,24 +43489,14 @@ impl AeronIdleStrategy<CResource<aeron_idle_strategy_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_idle_strategy_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_idle_strategy_t)
-                );
-                let inst: aeron_idle_strategy_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_idle_strategy_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_idle_strategy_t)
+        );
+        let value: aeron_idle_strategy_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -44219,48 +43761,29 @@ impl AeronImageBuffersReady<CResource<aeron_image_buffers_ready_t>> {
         subscriber_registration_id: i64,
         subscriber_position_id: i32,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_image_buffers_ready_t>::new(
-            move |ctx_field| {
-                let inst = aeron_image_buffers_ready_t {
-                    correlation_id: correlation_id.into(),
-                    session_id: session_id.into(),
-                    stream_id: stream_id.into(),
-                    subscriber_registration_id: subscriber_registration_id.into(),
-                    subscriber_position_id: subscriber_position_id.into(),
-                };
-                let inner_ptr: *mut aeron_image_buffers_ready_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_image_buffers_ready_t {
+            correlation_id: correlation_id.into(),
+            session_id: session_id.into(),
+            stream_id: stream_id.into(),
+            subscriber_registration_id: subscriber_registration_id.into(),
+            subscriber_position_id: subscriber_position_id.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_image_buffers_ready_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_image_buffers_ready_t)
-                );
-                let inst: aeron_image_buffers_ready_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_image_buffers_ready_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_image_buffers_ready_t)
+        );
+        let value: aeron_image_buffers_ready_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -44494,29 +44017,20 @@ impl AeronImageConstants<CResource<aeron_image_constants_t>> {
         subscriber_position_id: i32,
     ) -> Result<Self, AeronCError> {
         let subscription_copy = subscription;
-        let r_constructor = ManagedCResource::<aeron_image_constants_t>::new(
-            move |ctx_field| {
-                let inst = aeron_image_constants_t {
-                    subscription: subscription.into(),
-                    source_identity: source_identity.as_ptr(),
-                    correlation_id: correlation_id.into(),
-                    join_position: join_position.into(),
-                    position_bits_to_shift: position_bits_to_shift.into(),
-                    term_buffer_length: term_buffer_length.into(),
-                    mtu_length: mtu_length.into(),
-                    session_id: session_id.into(),
-                    initial_term_id: initial_term_id.into(),
-                    subscriber_position_id: subscriber_position_id.into(),
-                };
-                let inner_ptr: *mut aeron_image_constants_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_image_constants_t {
+            subscription: subscription.into(),
+            source_identity: source_identity.as_ptr(),
+            correlation_id: correlation_id.into(),
+            join_position: join_position.into(),
+            position_bits_to_shift: position_bits_to_shift.into(),
+            term_buffer_length: term_buffer_length.into(),
+            mtu_length: mtu_length.into(),
+            session_id: session_id.into(),
+            initial_term_id: initial_term_id.into(),
+            subscriber_position_id: subscriber_position_id.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -44526,24 +44040,14 @@ impl AeronImageConstants<CResource<aeron_image_constants_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_image_constants_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_image_constants_t)
-                );
-                let inst: aeron_image_constants_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_image_constants_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_image_constants_t)
+        );
+        let value: aeron_image_constants_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -44802,47 +44306,28 @@ impl AeronImageMessage<CResource<aeron_image_message_t>> {
         stream_id: i32,
         channel_length: i32,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_image_message_t>::new(
-            move |ctx_field| {
-                let inst = aeron_image_message_t {
-                    correlation_id: correlation_id.into(),
-                    subscription_registration_id: subscription_registration_id.into(),
-                    stream_id: stream_id.into(),
-                    channel_length: channel_length.into(),
-                };
-                let inner_ptr: *mut aeron_image_message_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_image_message_t {
+            correlation_id: correlation_id.into(),
+            subscription_registration_id: subscription_registration_id.into(),
+            stream_id: stream_id.into(),
+            channel_length: channel_length.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_image_message_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_image_message_t)
-                );
-                let inst: aeron_image_message_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_image_message_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_image_message_t)
+        );
+        let value: aeron_image_message_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -44989,7 +44474,7 @@ mod aeron_image_message_t_allocation_tests {
 }
 unsafe impl NativeResource for aeron_image_t {
     type Policy = LocalResource;
-    type Pointer = ReloadPointer;
+    type Pointer = ReloadPointer<RetainedResourceValue<Option<ResourceRef<ManagedCResource<aeron_subscription_t>>>>>;
 }
 #[derive(Clone)]
 pub struct AeronImage<S: ResourceStorage<aeron_image_t> = LiveCResource<aeron_image_t>> {
@@ -46001,25 +45486,16 @@ impl AeronInt64CounterMap<CResource<aeron_int64_counter_map_t>> {
         resize_threshold: usize,
         initial_value: i64,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_int64_counter_map_t>::new(
-            move |ctx_field| {
-                let inst = aeron_int64_counter_map_t {
-                    entries: entries as *mut _,
-                    load_factor: load_factor.into(),
-                    entries_length: entries_length.into(),
-                    size: size.into(),
-                    resize_threshold: resize_threshold.into(),
-                    initial_value: initial_value.into(),
-                };
-                let inner_ptr: *mut aeron_int64_counter_map_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_int64_counter_map_t {
+            entries: entries as *mut _,
+            load_factor: load_factor.into(),
+            entries_length: entries_length.into(),
+            size: size.into(),
+            resize_threshold: resize_threshold.into(),
+            initial_value: initial_value.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -46029,24 +45505,14 @@ impl AeronInt64CounterMap<CResource<aeron_int64_counter_map_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_int64_counter_map_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_int64_counter_map_t)
-                );
-                let inst: aeron_int64_counter_map_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_int64_counter_map_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_int64_counter_map_t)
+        );
+        let value: aeron_int64_counter_map_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -46270,25 +45736,16 @@ impl AeronInt64ToPtrHashMap<CResource<aeron_int64_to_ptr_hash_map_t>> {
         size: usize,
         resize_threshold: usize,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_int64_to_ptr_hash_map_t>::new(
-            move |ctx_field| {
-                let inst = aeron_int64_to_ptr_hash_map_t {
-                    keys: keys as *mut _,
-                    values: values.into(),
-                    load_factor: load_factor.into(),
-                    capacity: capacity.into(),
-                    size: size.into(),
-                    resize_threshold: resize_threshold.into(),
-                };
-                let inner_ptr: *mut aeron_int64_to_ptr_hash_map_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_int64_to_ptr_hash_map_t {
+            keys: keys as *mut _,
+            values: values.into(),
+            load_factor: load_factor.into(),
+            capacity: capacity.into(),
+            size: size.into(),
+            resize_threshold: resize_threshold.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -46298,24 +45755,14 @@ impl AeronInt64ToPtrHashMap<CResource<aeron_int64_to_ptr_hash_map_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_int64_to_ptr_hash_map_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_int64_to_ptr_hash_map_t)
-                );
-                let inst: aeron_int64_to_ptr_hash_map_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_int64_to_ptr_hash_map_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_int64_to_ptr_hash_map_t)
+        );
+        let value: aeron_int64_to_ptr_hash_map_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -46536,22 +45983,13 @@ impl AeronInt64ToTaggedPtrEntry<CResource<aeron_int64_to_tagged_ptr_entry_t>> {
     #[doc = r" # Safety"]
     #[doc = r" Pointer fields must refer to valid storage for every use of this struct."]
     pub unsafe fn new(value: *mut ::std::os::raw::c_void, internal_flags: u32, tag: u32) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_int64_to_tagged_ptr_entry_t>::new(
-            move |ctx_field| {
-                let inst = aeron_int64_to_tagged_ptr_entry_t {
-                    value: value.into(),
-                    internal_flags: internal_flags.into(),
-                    tag: tag.into(),
-                };
-                let inner_ptr: *mut aeron_int64_to_tagged_ptr_entry_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_int64_to_tagged_ptr_entry_t {
+            value: value.into(),
+            internal_flags: internal_flags.into(),
+            tag: tag.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -46561,24 +45999,14 @@ impl AeronInt64ToTaggedPtrEntry<CResource<aeron_int64_to_tagged_ptr_entry_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_int64_to_tagged_ptr_entry_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_int64_to_tagged_ptr_entry_t)
-                );
-                let inst: aeron_int64_to_tagged_ptr_entry_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_int64_to_tagged_ptr_entry_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_int64_to_tagged_ptr_entry_t)
+        );
+        let value: aeron_int64_to_tagged_ptr_entry_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -46797,25 +46225,16 @@ impl AeronInt64ToTaggedPtrHashMap<CResource<aeron_int64_to_tagged_ptr_hash_map_t
         resize_threshold: usize,
     ) -> Result<Self, AeronCError> {
         let entries_copy = entries;
-        let r_constructor = ManagedCResource::<aeron_int64_to_tagged_ptr_hash_map_t>::new(
-            move |ctx_field| {
-                let inst = aeron_int64_to_tagged_ptr_hash_map_t {
-                    keys: keys as *mut _,
-                    entries: entries.into(),
-                    load_factor: load_factor.into(),
-                    capacity: capacity.into(),
-                    size: size.into(),
-                    resize_threshold: resize_threshold.into(),
-                };
-                let inner_ptr: *mut aeron_int64_to_tagged_ptr_hash_map_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_int64_to_tagged_ptr_hash_map_t {
+            keys: keys as *mut _,
+            entries: entries.into(),
+            load_factor: load_factor.into(),
+            capacity: capacity.into(),
+            size: size.into(),
+            resize_threshold: resize_threshold.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -46825,24 +46244,14 @@ impl AeronInt64ToTaggedPtrHashMap<CResource<aeron_int64_to_tagged_ptr_hash_map_t
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_int64_to_tagged_ptr_hash_map_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_int64_to_tagged_ptr_hash_map_t)
-                );
-                let inst: aeron_int64_to_tagged_ptr_hash_map_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_int64_to_tagged_ptr_hash_map_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_int64_to_tagged_ptr_hash_map_t)
+        );
+        let value: aeron_int64_to_tagged_ptr_hash_map_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -47072,21 +46481,12 @@ impl AeronIovec<CResource<aeron_iovec_t>> {
     #[doc = r" # Safety"]
     #[doc = r" Pointer fields must refer to valid storage for every use of this struct."]
     pub unsafe fn new(iov_base: &mut [u8]) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_iovec_t>::new(
-            move |ctx_field| {
-                let inst = aeron_iovec_t {
-                    iov_base: iov_base.as_ptr() as *mut _,
-                    iov_len: iov_base.len() as _,
-                };
-                let inner_ptr: *mut aeron_iovec_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_iovec_t {
+            iov_base: iov_base.as_ptr() as *mut _,
+            iov_len: iov_base.len() as _,
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -47096,21 +46496,11 @@ impl AeronIovec<CResource<aeron_iovec_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_iovec_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!("creating zeroed empty resource on heap {}", stringify!(aeron_iovec_t));
-                let inst: aeron_iovec_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_iovec_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!("creating zeroed empty resource on heap {}", stringify!(aeron_iovec_t));
+        let value: aeron_iovec_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -47316,23 +46706,14 @@ impl AeronIpcChannelParams<CResource<aeron_ipc_channel_params_t>> {
         control_mode: &std::ffi::CStr,
         additional_params: AeronUriParams<Inline<aeron_uri_params_t>>,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_ipc_channel_params_t>::new(
-            move |ctx_field| {
-                let inst = aeron_ipc_channel_params_t {
-                    channel_tag: channel_tag.as_ptr(),
-                    entity_tag: entity_tag.as_ptr(),
-                    control_mode: control_mode.as_ptr(),
-                    additional_params: additional_params.into(),
-                };
-                let inner_ptr: *mut aeron_ipc_channel_params_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_ipc_channel_params_t {
+            channel_tag: channel_tag.as_ptr(),
+            entity_tag: entity_tag.as_ptr(),
+            control_mode: control_mode.as_ptr(),
+            additional_params: additional_params.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -47342,24 +46723,14 @@ impl AeronIpcChannelParams<CResource<aeron_ipc_channel_params_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_ipc_channel_params_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_ipc_channel_params_t)
-                );
-                let inst: aeron_ipc_channel_params_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_ipc_channel_params_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_ipc_channel_params_t)
+        );
+        let value: aeron_ipc_channel_params_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -47600,22 +46971,13 @@ impl AeronIpcPublicationEntry<CResource<aeron_ipc_publication_entry_t>> {
     ) -> Result<Self, AeronCError> {
         let publication_copy = publication;
         let mapped_raw_log_copy = mapped_raw_log;
-        let r_constructor = ManagedCResource::<aeron_ipc_publication_entry_t>::new(
-            move |ctx_field| {
-                let inst = aeron_ipc_publication_entry_t {
-                    publication: publication.into(),
-                    mapped_raw_log: mapped_raw_log.into(),
-                    log_file_name: log_file_name.as_ptr(),
-                };
-                let inner_ptr: *mut aeron_ipc_publication_entry_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_ipc_publication_entry_t {
+            publication: publication.into(),
+            mapped_raw_log: mapped_raw_log.into(),
+            log_file_name: log_file_name.as_ptr(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -47625,24 +46987,14 @@ impl AeronIpcPublicationEntry<CResource<aeron_ipc_publication_entry_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_ipc_publication_entry_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_ipc_publication_entry_t)
-                );
-                let inst: aeron_ipc_publication_entry_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_ipc_publication_entry_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_ipc_publication_entry_t)
+        );
+        let value: aeron_ipc_publication_entry_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -47908,24 +47260,14 @@ impl AeronIpcPublication<CResource<aeron_ipc_publication_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_ipc_publication_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_ipc_publication_t)
-                );
-                let inst: aeron_ipc_publication_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_ipc_publication_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_ipc_publication_t)
+        );
+        let value: aeron_ipc_publication_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -48408,22 +47750,13 @@ impl AeronLingerResourceEntry<CResource<aeron_linger_resource_entry_t>> {
     #[doc = r" # Safety"]
     #[doc = r" Pointer fields must refer to valid storage for every use of this struct."]
     pub unsafe fn new(has_reached_end_of_life: bool, buffer: *mut u8, timeout_ns: i64) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_linger_resource_entry_t>::new(
-            move |ctx_field| {
-                let inst = aeron_linger_resource_entry_t {
-                    has_reached_end_of_life: has_reached_end_of_life.into(),
-                    buffer: buffer.into(),
-                    timeout_ns: timeout_ns.into(),
-                };
-                let inner_ptr: *mut aeron_linger_resource_entry_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_linger_resource_entry_t {
+            has_reached_end_of_life: has_reached_end_of_life.into(),
+            buffer: buffer.into(),
+            timeout_ns: timeout_ns.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -48433,24 +47766,14 @@ impl AeronLingerResourceEntry<CResource<aeron_linger_resource_entry_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_linger_resource_entry_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_linger_resource_entry_t)
-                );
-                let inst: aeron_linger_resource_entry_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_linger_resource_entry_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_linger_resource_entry_t)
+        );
+        let value: aeron_linger_resource_entry_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -48658,46 +47981,27 @@ impl AeronLocalSockaddrKeyLayout<CResource<aeron_local_sockaddr_key_layout_t>> {
         local_sockaddr_len: i32,
         local_sockaddr: [::std::os::raw::c_char; 104usize],
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_local_sockaddr_key_layout_t>::new(
-            move |ctx_field| {
-                let inst = aeron_local_sockaddr_key_layout_t {
-                    channel_status_id: channel_status_id.into(),
-                    local_sockaddr_len: local_sockaddr_len.into(),
-                    local_sockaddr: local_sockaddr.into(),
-                };
-                let inner_ptr: *mut aeron_local_sockaddr_key_layout_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_local_sockaddr_key_layout_t {
+            channel_status_id: channel_status_id.into(),
+            local_sockaddr_len: local_sockaddr_len.into(),
+            local_sockaddr: local_sockaddr.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_local_sockaddr_key_layout_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_local_sockaddr_key_layout_t)
-                );
-                let inst: aeron_local_sockaddr_key_layout_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_local_sockaddr_key_layout_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_local_sockaddr_key_layout_t)
+        );
+        let value: aeron_local_sockaddr_key_layout_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -48900,24 +48204,14 @@ impl AeronLogBuffer<CResource<aeron_log_buffer_t>> {
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_log_buffer_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_log_buffer_t)
-                );
-                let inst: aeron_log_buffer_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_log_buffer_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_log_buffer_t)
+        );
+        let value: aeron_log_buffer_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -49132,83 +48426,64 @@ impl AeronLogbufferMetadata<CResource<aeron_logbuffer_metadata_t>> {
         pad3: [u8; 2usize],
         untethered_linger_timeout_ns: i64,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_logbuffer_metadata_t>::new(
-            move |ctx_field| {
-                let inst = aeron_logbuffer_metadata_t {
-                    term_tail_counters: term_tail_counters.into(),
-                    active_term_count: active_term_count.into(),
-                    pad1: pad1.into(),
-                    end_of_stream_position: end_of_stream_position.into(),
-                    is_connected: is_connected.into(),
-                    active_transport_count: active_transport_count.into(),
-                    pad2: pad2.into(),
-                    correlation_id: correlation_id.into(),
-                    initial_term_id: initial_term_id.into(),
-                    default_frame_header_length: default_frame_header_length.into(),
-                    mtu_length: mtu_length.into(),
-                    term_length: term_length.into(),
-                    page_size: page_size.into(),
-                    publication_window_length: publication_window_length.into(),
-                    receiver_window_length: receiver_window_length.into(),
-                    socket_sndbuf_length: socket_sndbuf_length.into(),
-                    os_default_socket_sndbuf_length: os_default_socket_sndbuf_length.into(),
-                    os_max_socket_sndbuf_length: os_max_socket_sndbuf_length.into(),
-                    socket_rcvbuf_length: socket_rcvbuf_length.into(),
-                    os_default_socket_rcvbuf_length: os_default_socket_rcvbuf_length.into(),
-                    os_max_socket_rcvbuf_length: os_max_socket_rcvbuf_length.into(),
-                    max_resend: max_resend.into(),
-                    default_header: default_header.into(),
-                    entity_tag: entity_tag.into(),
-                    response_correlation_id: response_correlation_id.into(),
-                    linger_timeout_ns: linger_timeout_ns.into(),
-                    untethered_window_limit_timeout_ns: untethered_window_limit_timeout_ns.into(),
-                    untethered_resting_timeout_ns: untethered_resting_timeout_ns.into(),
-                    group: group.into(),
-                    is_response: is_response.into(),
-                    rejoin: rejoin.into(),
-                    reliable: reliable.into(),
-                    sparse: sparse.into(),
-                    signal_eos: signal_eos.into(),
-                    spies_simulate_connection: spies_simulate_connection.into(),
-                    tether: tether.into(),
-                    is_publication_revoked: is_publication_revoked.into(),
-                    type_: type_.into(),
-                    pad3: pad3.into(),
-                    untethered_linger_timeout_ns: untethered_linger_timeout_ns.into(),
-                };
-                let inner_ptr: *mut aeron_logbuffer_metadata_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_logbuffer_metadata_t {
+            term_tail_counters: term_tail_counters.into(),
+            active_term_count: active_term_count.into(),
+            pad1: pad1.into(),
+            end_of_stream_position: end_of_stream_position.into(),
+            is_connected: is_connected.into(),
+            active_transport_count: active_transport_count.into(),
+            pad2: pad2.into(),
+            correlation_id: correlation_id.into(),
+            initial_term_id: initial_term_id.into(),
+            default_frame_header_length: default_frame_header_length.into(),
+            mtu_length: mtu_length.into(),
+            term_length: term_length.into(),
+            page_size: page_size.into(),
+            publication_window_length: publication_window_length.into(),
+            receiver_window_length: receiver_window_length.into(),
+            socket_sndbuf_length: socket_sndbuf_length.into(),
+            os_default_socket_sndbuf_length: os_default_socket_sndbuf_length.into(),
+            os_max_socket_sndbuf_length: os_max_socket_sndbuf_length.into(),
+            socket_rcvbuf_length: socket_rcvbuf_length.into(),
+            os_default_socket_rcvbuf_length: os_default_socket_rcvbuf_length.into(),
+            os_max_socket_rcvbuf_length: os_max_socket_rcvbuf_length.into(),
+            max_resend: max_resend.into(),
+            default_header: default_header.into(),
+            entity_tag: entity_tag.into(),
+            response_correlation_id: response_correlation_id.into(),
+            linger_timeout_ns: linger_timeout_ns.into(),
+            untethered_window_limit_timeout_ns: untethered_window_limit_timeout_ns.into(),
+            untethered_resting_timeout_ns: untethered_resting_timeout_ns.into(),
+            group: group.into(),
+            is_response: is_response.into(),
+            rejoin: rejoin.into(),
+            reliable: reliable.into(),
+            sparse: sparse.into(),
+            signal_eos: signal_eos.into(),
+            spies_simulate_connection: spies_simulate_connection.into(),
+            tether: tether.into(),
+            is_publication_revoked: is_publication_revoked.into(),
+            type_: type_.into(),
+            pad3: pad3.into(),
+            untethered_linger_timeout_ns: untethered_linger_timeout_ns.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_logbuffer_metadata_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_logbuffer_metadata_t)
-                );
-                let inst: aeron_logbuffer_metadata_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_logbuffer_metadata_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_logbuffer_metadata_t)
+        );
+        let value: aeron_logbuffer_metadata_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -49598,46 +48873,27 @@ impl<S: ResourceStorage<aeron_loss_detector_gap_t>> core::fmt::Debug for AeronLo
 impl AeronLossDetectorGap<CResource<aeron_loss_detector_gap_t>> {
     #[inline]
     pub fn new(term_id: i32, term_offset: i32, length: usize) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_loss_detector_gap_t>::new(
-            move |ctx_field| {
-                let inst = aeron_loss_detector_gap_t {
-                    term_id: term_id.into(),
-                    term_offset: term_offset.into(),
-                    length: length.into(),
-                };
-                let inner_ptr: *mut aeron_loss_detector_gap_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_loss_detector_gap_t {
+            term_id: term_id.into(),
+            term_offset: term_offset.into(),
+            length: length.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_loss_detector_gap_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_loss_detector_gap_t)
-                );
-                let inst: aeron_loss_detector_gap_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_loss_detector_gap_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_loss_detector_gap_t)
+        );
+        let value: aeron_loss_detector_gap_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -49844,25 +49100,16 @@ impl AeronLossDetector<CResource<aeron_loss_detector_t>> {
         expiry_ns: i64,
     ) -> Result<Self, AeronCError> {
         let feedback_delay_state_copy = feedback_delay_state;
-        let r_constructor = ManagedCResource::<aeron_loss_detector_t>::new(
-            move |ctx_field| {
-                let inst = aeron_loss_detector_t {
-                    on_gap_detected: on_gap_detected.into(),
-                    feedback_delay_state: feedback_delay_state.into(),
-                    on_gap_detected_clientd: on_gap_detected_clientd.into(),
-                    scanned_gap: scanned_gap.into(),
-                    active_gap: active_gap.into(),
-                    expiry_ns: expiry_ns.into(),
-                };
-                let inner_ptr: *mut aeron_loss_detector_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_loss_detector_t {
+            on_gap_detected: on_gap_detected.into(),
+            feedback_delay_state: feedback_delay_state.into(),
+            on_gap_detected_clientd: on_gap_detected_clientd.into(),
+            scanned_gap: scanned_gap.into(),
+            active_gap: active_gap.into(),
+            expiry_ns: expiry_ns.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -49872,24 +49119,14 @@ impl AeronLossDetector<CResource<aeron_loss_detector_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_loss_detector_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_loss_detector_t)
-                );
-                let inst: aeron_loss_detector_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_loss_detector_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_loss_detector_t)
+        );
+        let value: aeron_loss_detector_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -50294,23 +49531,14 @@ impl AeronLossGenerator<CResource<aeron_loss_generator_t>> {
         should_drop_frame_detailed: aeron_loss_generator_should_drop_frame_detailed_func_t,
         close: ::std::option::Option<unsafe extern "C" fn(generator: *mut aeron_loss_generator_stct)>,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_loss_generator_t>::new(
-            move |ctx_field| {
-                let inst = aeron_loss_generator_t {
-                    state: state.into(),
-                    should_drop_frame_simple: should_drop_frame_simple.into(),
-                    should_drop_frame_detailed: should_drop_frame_detailed.into(),
-                    close: close.into(),
-                };
-                let inner_ptr: *mut aeron_loss_generator_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_loss_generator_t {
+            state: state.into(),
+            should_drop_frame_simple: should_drop_frame_simple.into(),
+            should_drop_frame_detailed: should_drop_frame_detailed.into(),
+            close: close.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -50320,24 +49548,14 @@ impl AeronLossGenerator<CResource<aeron_loss_generator_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_loss_generator_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_loss_generator_t)
-                );
-                let inst: aeron_loss_generator_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_loss_generator_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_loss_generator_t)
+        );
+        let value: aeron_loss_generator_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -50547,49 +49765,30 @@ impl AeronLossReporterEntry<CResource<aeron_loss_reporter_entry_t>> {
         session_id: i32,
         stream_id: i32,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_loss_reporter_entry_t>::new(
-            move |ctx_field| {
-                let inst = aeron_loss_reporter_entry_t {
-                    observation_count: observation_count.into(),
-                    total_bytes_lost: total_bytes_lost.into(),
-                    first_observation_timestamp: first_observation_timestamp.into(),
-                    last_observation_timestamp: last_observation_timestamp.into(),
-                    session_id: session_id.into(),
-                    stream_id: stream_id.into(),
-                };
-                let inner_ptr: *mut aeron_loss_reporter_entry_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_loss_reporter_entry_t {
+            observation_count: observation_count.into(),
+            total_bytes_lost: total_bytes_lost.into(),
+            first_observation_timestamp: first_observation_timestamp.into(),
+            last_observation_timestamp: last_observation_timestamp.into(),
+            session_id: session_id.into(),
+            stream_id: stream_id.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_loss_reporter_entry_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_loss_reporter_entry_t)
-                );
-                let inst: aeron_loss_reporter_entry_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_loss_reporter_entry_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_loss_reporter_entry_t)
+        );
+        let value: aeron_loss_reporter_entry_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -50808,22 +50007,13 @@ impl AeronLossReporter<CResource<aeron_loss_reporter_t>> {
     #[doc = r" # Safety"]
     #[doc = r" Pointer fields must refer to valid storage for every use of this struct."]
     pub unsafe fn new(buffer: *mut u8, next_record_offset: usize, capacity: usize) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_loss_reporter_t>::new(
-            move |ctx_field| {
-                let inst = aeron_loss_reporter_t {
-                    buffer: buffer.into(),
-                    next_record_offset: next_record_offset.into(),
-                    capacity: capacity.into(),
-                };
-                let inner_ptr: *mut aeron_loss_reporter_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_loss_reporter_t {
+            buffer: buffer.into(),
+            next_record_offset: next_record_offset.into(),
+            capacity: capacity.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -50833,24 +50023,14 @@ impl AeronLossReporter<CResource<aeron_loss_reporter_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_loss_reporter_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_loss_reporter_t)
-                );
-                let inst: aeron_loss_reporter_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_loss_reporter_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_loss_reporter_t)
+        );
+        let value: aeron_loss_reporter_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -51264,21 +50444,12 @@ impl AeronMappedBuffer<CResource<aeron_mapped_buffer_t>> {
     #[doc = r" # Safety"]
     #[doc = r" Pointer fields must refer to valid storage for every use of this struct."]
     pub unsafe fn new(addr: &mut [u8]) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_mapped_buffer_t>::new(
-            move |ctx_field| {
-                let inst = aeron_mapped_buffer_t {
-                    addr: addr.as_ptr() as *mut _,
-                    length: addr.len() as _,
-                };
-                let inner_ptr: *mut aeron_mapped_buffer_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_mapped_buffer_t {
+            addr: addr.as_ptr() as *mut _,
+            length: addr.len() as _,
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -51288,24 +50459,14 @@ impl AeronMappedBuffer<CResource<aeron_mapped_buffer_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_mapped_buffer_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_mapped_buffer_t)
-                );
-                let inst: aeron_mapped_buffer_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_mapped_buffer_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_mapped_buffer_t)
+        );
+        let value: aeron_mapped_buffer_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -51505,21 +50666,12 @@ impl AeronMappedFile<CResource<aeron_mapped_file_t>> {
     #[doc = r" # Safety"]
     #[doc = r" Pointer fields must refer to valid storage for every use of this struct."]
     pub unsafe fn new(addr: *mut ::std::os::raw::c_void, length: usize) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_mapped_file_t>::new(
-            move |ctx_field| {
-                let inst = aeron_mapped_file_t {
-                    addr: addr.into(),
-                    length: length.into(),
-                };
-                let inner_ptr: *mut aeron_mapped_file_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_mapped_file_t {
+            addr: addr.into(),
+            length: length.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -51529,24 +50681,14 @@ impl AeronMappedFile<CResource<aeron_mapped_file_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_mapped_file_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_mapped_file_t)
-                );
-                let inst: aeron_mapped_file_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_mapped_file_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_mapped_file_t)
+        );
+        let value: aeron_mapped_file_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -51865,23 +51007,14 @@ impl AeronMappedRawLog<CResource<aeron_mapped_raw_log_t>> {
         mapped_file: AeronMappedFile<Inline<aeron_mapped_file_t>>,
         term_length: usize,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_mapped_raw_log_t>::new(
-            move |ctx_field| {
-                let inst = aeron_mapped_raw_log_t {
-                    term_buffers: term_buffers.into(),
-                    log_meta_data: log_meta_data.into(),
-                    mapped_file: mapped_file.into(),
-                    term_length: term_length.into(),
-                };
-                let inner_ptr: *mut aeron_mapped_raw_log_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_mapped_raw_log_t {
+            term_buffers: term_buffers.into(),
+            log_meta_data: log_meta_data.into(),
+            mapped_file: mapped_file.into(),
+            term_length: term_length.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -51891,24 +51024,14 @@ impl AeronMappedRawLog<CResource<aeron_mapped_raw_log_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_mapped_raw_log_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_mapped_raw_log_t)
-                );
-                let inst: aeron_mapped_raw_log_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_mapped_raw_log_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_mapped_raw_log_t)
+        );
+        let value: aeron_mapped_raw_log_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -52199,23 +51322,14 @@ impl AeronMpscRb<CResource<aeron_mpsc_rb_t>> {
         max_message_length: usize,
     ) -> Result<Self, AeronCError> {
         let descriptor_copy = descriptor;
-        let r_constructor = ManagedCResource::<aeron_mpsc_rb_t>::new(
-            move |ctx_field| {
-                let inst = aeron_mpsc_rb_t {
-                    buffer: buffer.into(),
-                    descriptor: descriptor.into(),
-                    capacity: capacity.into(),
-                    max_message_length: max_message_length.into(),
-                };
-                let inner_ptr: *mut aeron_mpsc_rb_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_mpsc_rb_t {
+            buffer: buffer.into(),
+            descriptor: descriptor.into(),
+            capacity: capacity.into(),
+            max_message_length: max_message_length.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -52225,21 +51339,11 @@ impl AeronMpscRb<CResource<aeron_mpsc_rb_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_mpsc_rb_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!("creating zeroed empty resource on heap {}", stringify!(aeron_mpsc_rb_t));
-                let inst: aeron_mpsc_rb_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_mpsc_rb_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!("creating zeroed empty resource on heap {}", stringify!(aeron_mpsc_rb_t));
+        let value: aeron_mpsc_rb_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -52823,49 +51927,30 @@ impl AeronNakHeader<CResource<aeron_nak_header_t>> {
         term_offset: i32,
         length: i32,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_nak_header_t>::new(
-            move |ctx_field| {
-                let inst = aeron_nak_header_t {
-                    frame_header: frame_header.into(),
-                    session_id: session_id.into(),
-                    stream_id: stream_id.into(),
-                    term_id: term_id.into(),
-                    term_offset: term_offset.into(),
-                    length: length.into(),
-                };
-                let inner_ptr: *mut aeron_nak_header_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_nak_header_t {
+            frame_header: frame_header.into(),
+            session_id: session_id.into(),
+            stream_id: stream_id.into(),
+            term_id: term_id.into(),
+            term_offset: term_offset.into(),
+            length: length.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_nak_header_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_nak_header_t)
-                );
-                let inst: aeron_nak_header_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_nak_header_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_nak_header_t)
+        );
+        let value: aeron_nak_header_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -53073,45 +52158,26 @@ impl<S: ResourceStorage<aeron_named_interface_t>> core::fmt::Debug for AeronName
 impl AeronNamedInterface<CResource<aeron_named_interface_t>> {
     #[inline]
     pub fn new(name: [::std::os::raw::c_char; 16usize], port: ::std::os::raw::c_int) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_named_interface_t>::new(
-            move |ctx_field| {
-                let inst = aeron_named_interface_t {
-                    name: name.into(),
-                    port: port.into(),
-                };
-                let inner_ptr: *mut aeron_named_interface_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_named_interface_t {
+            name: name.into(),
+            port: port.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_named_interface_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_named_interface_t)
-                );
-                let inst: aeron_named_interface_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_named_interface_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_named_interface_t)
+        );
+        let value: aeron_named_interface_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -53314,22 +52380,13 @@ impl AeronNetworkPublicationEntry<CResource<aeron_network_publication_entry_t>> 
     ) -> Result<Self, AeronCError> {
         let publication_copy = publication;
         let mapped_raw_log_copy = mapped_raw_log;
-        let r_constructor = ManagedCResource::<aeron_network_publication_entry_t>::new(
-            move |ctx_field| {
-                let inst = aeron_network_publication_entry_t {
-                    publication: publication.into(),
-                    mapped_raw_log: mapped_raw_log.into(),
-                    log_file_name: log_file_name.as_ptr(),
-                };
-                let inner_ptr: *mut aeron_network_publication_entry_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_network_publication_entry_t {
+            publication: publication.into(),
+            mapped_raw_log: mapped_raw_log.into(),
+            log_file_name: log_file_name.as_ptr(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -53339,24 +52396,14 @@ impl AeronNetworkPublicationEntry<CResource<aeron_network_publication_entry_t>> 
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_network_publication_entry_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_network_publication_entry_t)
-                );
-                let inst: aeron_network_publication_entry_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_network_publication_entry_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_network_publication_entry_t)
+        );
+        let value: aeron_network_publication_entry_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -53651,24 +52698,14 @@ impl AeronNetworkPublication<CResource<aeron_network_publication_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_network_publication_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_network_publication_t)
-                );
-                let inst: aeron_network_publication_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_network_publication_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_network_publication_t)
+        );
+        let value: aeron_network_publication_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -54608,45 +53645,26 @@ impl<S: ResourceStorage<aeron_next_available_session_id_response_t>> core::fmt::
 impl AeronNextAvailableSessionIdResponse<CResource<aeron_next_available_session_id_response_t>> {
     #[inline]
     pub fn new(correlation_id: i64, next_session_id: i32) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_next_available_session_id_response_t>::new(
-            move |ctx_field| {
-                let inst = aeron_next_available_session_id_response_t {
-                    correlation_id: correlation_id.into(),
-                    next_session_id: next_session_id.into(),
-                };
-                let inner_ptr: *mut aeron_next_available_session_id_response_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_next_available_session_id_response_t {
+            correlation_id: correlation_id.into(),
+            next_session_id: next_session_id.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_next_available_session_id_response_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_next_available_session_id_response_t)
-                );
-                let inst: aeron_next_available_session_id_response_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_next_available_session_id_response_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_next_available_session_id_response_t)
+        );
+        let value: aeron_next_available_session_id_response_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -54850,30 +53868,19 @@ impl AeronAvailableCounterPair<CResource<aeron_on_available_counter_pair_t>> {
     pub fn new<AeronAvailableCounterHandlerImpl: AeronAvailableCounterCallback + Send + 'static>(
         handler: Option<&Handler<AeronAvailableCounterHandlerImpl, SharedCallback>>,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_on_available_counter_pair_t>::new(
-            move |ctx_field| {
-                let inst = aeron_on_available_counter_pair_t {
-                    handler: {
-                        let callback: aeron_on_available_counter_t = if handler.is_none() {
-                            None
-                        } else {
-                            Some(
-                                aeron_on_available_counter_t_callback::<AeronAvailableCounterHandlerImpl, SharedCallback>,
-                            )
-                        };
-                        callback
-                    },
-                    clientd: handler.map(|m| m.as_raw()).unwrap_or_else(|| std::ptr::null_mut()),
+        let value = aeron_on_available_counter_pair_t {
+            handler: {
+                let callback: aeron_on_available_counter_t = if handler.is_none() {
+                    None
+                } else {
+                    Some(aeron_on_available_counter_t_callback::<AeronAvailableCounterHandlerImpl, SharedCallback>)
                 };
-                let inner_ptr: *mut aeron_on_available_counter_pair_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
+                callback
             },
-            None,
-            true,
-        )?;
+            clientd: handler.map(|m| m.as_raw()).unwrap_or_else(|| std::ptr::null_mut()),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         if let Some(__handler) = handler {
             if let Some(__inner) = result.inner.as_owned() {
@@ -54888,24 +53895,14 @@ impl AeronAvailableCounterPair<CResource<aeron_on_available_counter_pair_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_on_available_counter_pair_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_on_available_counter_pair_t)
-                );
-                let inst: aeron_on_available_counter_pair_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_on_available_counter_pair_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_on_available_counter_pair_t)
+        );
+        let value: aeron_on_available_counter_pair_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -55104,28 +54101,19 @@ impl AeronCloseClientPair<CResource<aeron_on_close_client_pair_t>> {
     pub fn new<AeronCloseClientHandlerImpl: AeronCloseClientCallback + Send + 'static>(
         handler: Option<&Handler<AeronCloseClientHandlerImpl, SharedCallback>>,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_on_close_client_pair_t>::new(
-            move |ctx_field| {
-                let inst = aeron_on_close_client_pair_t {
-                    handler: {
-                        let callback: aeron_on_close_client_t = if handler.is_none() {
-                            None
-                        } else {
-                            Some(aeron_on_close_client_t_callback::<AeronCloseClientHandlerImpl, SharedCallback>)
-                        };
-                        callback
-                    },
-                    clientd: handler.map(|m| m.as_raw()).unwrap_or_else(|| std::ptr::null_mut()),
+        let value = aeron_on_close_client_pair_t {
+            handler: {
+                let callback: aeron_on_close_client_t = if handler.is_none() {
+                    None
+                } else {
+                    Some(aeron_on_close_client_t_callback::<AeronCloseClientHandlerImpl, SharedCallback>)
                 };
-                let inner_ptr: *mut aeron_on_close_client_pair_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
+                callback
             },
-            None,
-            true,
-        )?;
+            clientd: handler.map(|m| m.as_raw()).unwrap_or_else(|| std::ptr::null_mut()),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         if let Some(__handler) = handler {
             if let Some(__inner) = result.inner.as_owned() {
@@ -55140,24 +54128,14 @@ impl AeronCloseClientPair<CResource<aeron_on_close_client_pair_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_on_close_client_pair_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_on_close_client_pair_t)
-                );
-                let inst: aeron_on_close_client_pair_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_on_close_client_pair_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_on_close_client_pair_t)
+        );
+        let value: aeron_on_close_client_pair_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -55357,33 +54335,19 @@ impl AeronUnavailableCounterPair<CResource<aeron_on_unavailable_counter_pair_t>>
     pub fn new<AeronUnavailableCounterHandlerImpl: AeronUnavailableCounterCallback + Send + 'static>(
         handler: Option<&Handler<AeronUnavailableCounterHandlerImpl, SharedCallback>>,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_on_unavailable_counter_pair_t>::new(
-            move |ctx_field| {
-                let inst = aeron_on_unavailable_counter_pair_t {
-                    handler: {
-                        let callback: aeron_on_unavailable_counter_t = if handler.is_none() {
-                            None
-                        } else {
-                            Some(
-                                aeron_on_unavailable_counter_t_callback::<
-                                    AeronUnavailableCounterHandlerImpl,
-                                    SharedCallback,
-                                >,
-                            )
-                        };
-                        callback
-                    },
-                    clientd: handler.map(|m| m.as_raw()).unwrap_or_else(|| std::ptr::null_mut()),
+        let value = aeron_on_unavailable_counter_pair_t {
+            handler: {
+                let callback: aeron_on_unavailable_counter_t = if handler.is_none() {
+                    None
+                } else {
+                    Some(aeron_on_unavailable_counter_t_callback::<AeronUnavailableCounterHandlerImpl, SharedCallback>)
                 };
-                let inner_ptr: *mut aeron_on_unavailable_counter_pair_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
+                callback
             },
-            None,
-            true,
-        )?;
+            clientd: handler.map(|m| m.as_raw()).unwrap_or_else(|| std::ptr::null_mut()),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         if let Some(__handler) = handler {
             if let Some(__inner) = result.inner.as_owned() {
@@ -55398,24 +54362,14 @@ impl AeronUnavailableCounterPair<CResource<aeron_on_unavailable_counter_pair_t>>
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_on_unavailable_counter_pair_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_on_unavailable_counter_pair_t)
-                );
-                let inst: aeron_on_unavailable_counter_pair_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_on_unavailable_counter_pair_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_on_unavailable_counter_pair_t)
+        );
+        let value: aeron_on_unavailable_counter_pair_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -55613,44 +54567,25 @@ impl<S: ResourceStorage<aeron_operation_succeeded_t>> core::fmt::Debug for Aeron
 impl AeronOperationSucceeded<CResource<aeron_operation_succeeded_t>> {
     #[inline]
     pub fn new(correlation_id: i64) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_operation_succeeded_t>::new(
-            move |ctx_field| {
-                let inst = aeron_operation_succeeded_t {
-                    correlation_id: correlation_id.into(),
-                };
-                let inner_ptr: *mut aeron_operation_succeeded_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_operation_succeeded_t {
+            correlation_id: correlation_id.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_operation_succeeded_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_operation_succeeded_t)
-                );
-                let inst: aeron_operation_succeeded_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_operation_succeeded_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_operation_succeeded_t)
+        );
+        let value: aeron_operation_succeeded_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -55842,45 +54777,26 @@ impl<S: ResourceStorage<aeron_option_header_t>> core::fmt::Debug for AeronOption
 impl AeronOptionHeader<CResource<aeron_option_header_t>> {
     #[inline]
     pub fn new(option_length: u16, type_: u16) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_option_header_t>::new(
-            move |ctx_field| {
-                let inst = aeron_option_header_t {
-                    option_length: option_length.into(),
-                    type_: type_.into(),
-                };
-                let inner_ptr: *mut aeron_option_header_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_option_header_t {
+            option_length: option_length.into(),
+            type_: type_.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_option_header_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_option_header_t)
-                );
-                let inst: aeron_option_header_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_option_header_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_option_header_t)
+        );
+        let value: aeron_option_header_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -56072,46 +54988,27 @@ impl AeronParsedAddress<CResource<aeron_parsed_address_t>> {
         port: [::std::os::raw::c_char; 8usize],
         ip_version_hint: ::std::os::raw::c_int,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_parsed_address_t>::new(
-            move |ctx_field| {
-                let inst = aeron_parsed_address_t {
-                    host: host.into(),
-                    port: port.into(),
-                    ip_version_hint: ip_version_hint.into(),
-                };
-                let inner_ptr: *mut aeron_parsed_address_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_parsed_address_t {
+            host: host.into(),
+            port: port.into(),
+            ip_version_hint: ip_version_hint.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_parsed_address_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_parsed_address_t)
-                );
-                let inst: aeron_parsed_address_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_parsed_address_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_parsed_address_t)
+        );
+        let value: aeron_parsed_address_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -56309,47 +55206,28 @@ impl AeronParsedInterface<CResource<aeron_parsed_interface_t>> {
         prefix: [::std::os::raw::c_char; 8usize],
         ip_version_hint: ::std::os::raw::c_int,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_parsed_interface_t>::new(
-            move |ctx_field| {
-                let inst = aeron_parsed_interface_t {
-                    host: host.into(),
-                    port: port.into(),
-                    prefix: prefix.into(),
-                    ip_version_hint: ip_version_hint.into(),
-                };
-                let inner_ptr: *mut aeron_parsed_interface_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_parsed_interface_t {
+            host: host.into(),
+            port: port.into(),
+            prefix: prefix.into(),
+            ip_version_hint: ip_version_hint.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_parsed_interface_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_parsed_interface_t)
-                );
-                let inst: aeron_parsed_interface_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_parsed_interface_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_parsed_interface_t)
+        );
+        let value: aeron_parsed_interface_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -56554,46 +55432,27 @@ impl AeronPerThreadError<CResource<aeron_per_thread_error_t>> {
         offset: usize,
         errmsg: [::std::os::raw::c_char; 8192usize],
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_per_thread_error_t>::new(
-            move |ctx_field| {
-                let inst = aeron_per_thread_error_t {
-                    errcode: errcode.into(),
-                    offset: offset.into(),
-                    errmsg: errmsg.into(),
-                };
-                let inner_ptr: *mut aeron_per_thread_error_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_per_thread_error_t {
+            errcode: errcode.into(),
+            offset: offset.into(),
+            errmsg: errmsg.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_per_thread_error_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_per_thread_error_t)
-                );
-                let inst: aeron_per_thread_error_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_per_thread_error_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_per_thread_error_t)
+        );
+        let value: aeron_per_thread_error_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -56794,36 +55653,27 @@ impl AeronPortManager<CResource<aeron_port_manager_t>> {
         get_managed_port: aeron_port_manager_get_managed_port_func_t,
         free_managed_port: Option<&Handler<AeronPortManagerFreeManagedPortFuncHandlerImpl, SharedCallback>>,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_port_manager_t>::new(
-            move |ctx_field| {
-                let inst = aeron_port_manager_t {
-                    get_managed_port: get_managed_port.into(),
-                    free_managed_port: {
-                        let callback: aeron_port_manager_free_managed_port_func_t = if free_managed_port.is_none() {
-                            None
-                        } else {
-                            Some(
-                                aeron_port_manager_free_managed_port_func_t_callback::<
-                                    AeronPortManagerFreeManagedPortFuncHandlerImpl,
-                                    SharedCallback,
-                                >,
-                            )
-                        };
-                        callback
-                    },
-                    state: free_managed_port
-                        .map(|m| m.as_raw())
-                        .unwrap_or_else(|| std::ptr::null_mut()),
+        let value = aeron_port_manager_t {
+            get_managed_port: get_managed_port.into(),
+            free_managed_port: {
+                let callback: aeron_port_manager_free_managed_port_func_t = if free_managed_port.is_none() {
+                    None
+                } else {
+                    Some(
+                        aeron_port_manager_free_managed_port_func_t_callback::<
+                            AeronPortManagerFreeManagedPortFuncHandlerImpl,
+                            SharedCallback,
+                        >,
+                    )
                 };
-                let inner_ptr: *mut aeron_port_manager_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
+                callback
             },
-            None,
-            true,
-        )?;
+            state: free_managed_port
+                .map(|m| m.as_raw())
+                .unwrap_or_else(|| std::ptr::null_mut()),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         if let Some(__handler) = free_managed_port {
             if let Some(__inner) = result.inner.as_owned() {
@@ -56838,24 +55688,14 @@ impl AeronPortManager<CResource<aeron_port_manager_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_port_manager_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_port_manager_t)
-                );
-                let inst: aeron_port_manager_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_port_manager_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_port_manager_t)
+        );
+        let value: aeron_port_manager_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -57044,21 +55884,12 @@ impl AeronPosition<CResource<aeron_position_t>> {
     #[doc = r" # Safety"]
     #[doc = r" Pointer fields must refer to valid storage for every use of this struct."]
     pub unsafe fn new(counter_id: i32, value_addr: &mut i64) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_position_t>::new(
-            move |ctx_field| {
-                let inst = aeron_position_t {
-                    counter_id: counter_id.into(),
-                    value_addr: value_addr as *mut _,
-                };
-                let inner_ptr: *mut aeron_position_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_position_t {
+            counter_id: counter_id.into(),
+            value_addr: value_addr as *mut _,
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -57068,24 +55899,14 @@ impl AeronPosition<CResource<aeron_position_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_position_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_position_t)
-                );
-                let inst: aeron_position_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_position_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_position_t)
+        );
+        let value: aeron_position_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -57290,50 +56111,31 @@ impl AeronPublicationBuffersReady<CResource<aeron_publication_buffers_ready_t>> 
         channel_status_indicator_id: i32,
         log_file_length: i32,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_publication_buffers_ready_t>::new(
-            move |ctx_field| {
-                let inst = aeron_publication_buffers_ready_t {
-                    correlation_id: correlation_id.into(),
-                    registration_id: registration_id.into(),
-                    session_id: session_id.into(),
-                    stream_id: stream_id.into(),
-                    position_limit_counter_id: position_limit_counter_id.into(),
-                    channel_status_indicator_id: channel_status_indicator_id.into(),
-                    log_file_length: log_file_length.into(),
-                };
-                let inner_ptr: *mut aeron_publication_buffers_ready_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_publication_buffers_ready_t {
+            correlation_id: correlation_id.into(),
+            registration_id: registration_id.into(),
+            session_id: session_id.into(),
+            stream_id: stream_id.into(),
+            position_limit_counter_id: position_limit_counter_id.into(),
+            channel_status_indicator_id: channel_status_indicator_id.into(),
+            log_file_length: log_file_length.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_publication_buffers_ready_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_publication_buffers_ready_t)
-                );
-                let inst: aeron_publication_buffers_ready_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_publication_buffers_ready_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_publication_buffers_ready_t)
+        );
+        let value: aeron_publication_buffers_ready_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -57564,46 +56366,27 @@ impl AeronPublicationCommand<CResource<aeron_publication_command_t>> {
         stream_id: i32,
         channel_length: i32,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_publication_command_t>::new(
-            move |ctx_field| {
-                let inst = aeron_publication_command_t {
-                    correlated: correlated.into(),
-                    stream_id: stream_id.into(),
-                    channel_length: channel_length.into(),
-                };
-                let inner_ptr: *mut aeron_publication_command_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_publication_command_t {
+            correlated: correlated.into(),
+            stream_id: stream_id.into(),
+            channel_length: channel_length.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_publication_command_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_publication_command_t)
-                );
-                let inst: aeron_publication_command_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_publication_command_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_publication_command_t)
+        );
+        let value: aeron_publication_command_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -57835,56 +56618,37 @@ impl AeronPublicationConstants<CResource<aeron_publication_constants_t>> {
         publication_limit_counter_id: i32,
         channel_status_indicator_id: i32,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_publication_constants_t>::new(
-            move |ctx_field| {
-                let inst = aeron_publication_constants_t {
-                    channel: channel.as_ptr(),
-                    original_registration_id: original_registration_id.into(),
-                    registration_id: registration_id.into(),
-                    max_possible_position: max_possible_position.into(),
-                    position_bits_to_shift: position_bits_to_shift.into(),
-                    term_buffer_length: term_buffer_length.into(),
-                    max_message_length: max_message_length.into(),
-                    max_payload_length: max_payload_length.into(),
-                    stream_id: stream_id.into(),
-                    session_id: session_id.into(),
-                    initial_term_id: initial_term_id.into(),
-                    publication_limit_counter_id: publication_limit_counter_id.into(),
-                    channel_status_indicator_id: channel_status_indicator_id.into(),
-                };
-                let inner_ptr: *mut aeron_publication_constants_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_publication_constants_t {
+            channel: channel.as_ptr(),
+            original_registration_id: original_registration_id.into(),
+            registration_id: registration_id.into(),
+            max_possible_position: max_possible_position.into(),
+            position_bits_to_shift: position_bits_to_shift.into(),
+            term_buffer_length: term_buffer_length.into(),
+            max_message_length: max_message_length.into(),
+            max_payload_length: max_payload_length.into(),
+            stream_id: stream_id.into(),
+            session_id: session_id.into(),
+            initial_term_id: initial_term_id.into(),
+            publication_limit_counter_id: publication_limit_counter_id.into(),
+            channel_status_indicator_id: channel_status_indicator_id.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_publication_constants_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_publication_constants_t)
-                );
-                let inst: aeron_publication_constants_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_publication_constants_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_publication_constants_t)
+        );
+        let value: aeron_publication_constants_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -58176,55 +56940,36 @@ impl AeronPublicationError<CResource<aeron_publication_error_t>> {
         error_message_length: i32,
         error_message: [u8; 1usize],
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_publication_error_t>::new(
-            move |ctx_field| {
-                let inst = aeron_publication_error_t {
-                    registration_id: registration_id.into(),
-                    destination_registration_id: destination_registration_id.into(),
-                    session_id: session_id.into(),
-                    stream_id: stream_id.into(),
-                    receiver_id: receiver_id.into(),
-                    group_tag: group_tag.into(),
-                    address_type: address_type.into(),
-                    source_port: source_port.into(),
-                    source_address: source_address.into(),
-                    error_code: error_code.into(),
-                    error_message_length: error_message_length.into(),
-                    error_message: error_message.into(),
-                };
-                let inner_ptr: *mut aeron_publication_error_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_publication_error_t {
+            registration_id: registration_id.into(),
+            destination_registration_id: destination_registration_id.into(),
+            session_id: session_id.into(),
+            stream_id: stream_id.into(),
+            receiver_id: receiver_id.into(),
+            group_tag: group_tag.into(),
+            address_type: address_type.into(),
+            source_port: source_port.into(),
+            source_address: source_address.into(),
+            error_code: error_code.into(),
+            error_message_length: error_message_length.into(),
+            error_message: error_message.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_publication_error_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_publication_error_t)
-                );
-                let inst: aeron_publication_error_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_publication_error_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_publication_error_t)
+        );
+        let value: aeron_publication_error_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -58476,24 +57221,14 @@ impl AeronPublicationErrorValues<CResource<aeron_publication_error_values_t>> {
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_publication_error_values_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_publication_error_values_t)
-                );
-                let inst: aeron_publication_error_values_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_publication_error_values_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_publication_error_values_t)
+        );
+        let value: aeron_publication_error_values_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -58727,29 +57462,20 @@ impl AeronPublicationImageConnection<CResource<aeron_publication_image_connectio
     ) -> Result<Self, AeronCError> {
         let destination_copy = destination;
         let control_addr_copy = control_addr;
-        let r_constructor = ManagedCResource::<aeron_publication_image_connection_t>::new(
-            move |ctx_field| {
-                let inst = aeron_publication_image_connection_t {
-                    padding_before: padding_before.into(),
-                    resolved_control_address_for_implicit_unicast_channels:
-                        resolved_control_address_for_implicit_unicast_channels.into(),
-                    destination: destination.into(),
-                    control_addr: control_addr.into(),
-                    is_eos: is_eos.into(),
-                    time_of_last_activity_ns: time_of_last_activity_ns.into(),
-                    time_of_last_frame_ns: time_of_last_frame_ns.into(),
-                    eos_position: eos_position.into(),
-                    padding_after: padding_after.into(),
-                };
-                let inner_ptr: *mut aeron_publication_image_connection_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_publication_image_connection_t {
+            padding_before: padding_before.into(),
+            resolved_control_address_for_implicit_unicast_channels:
+                resolved_control_address_for_implicit_unicast_channels.into(),
+            destination: destination.into(),
+            control_addr: control_addr.into(),
+            is_eos: is_eos.into(),
+            time_of_last_activity_ns: time_of_last_activity_ns.into(),
+            time_of_last_frame_ns: time_of_last_frame_ns.into(),
+            eos_position: eos_position.into(),
+            padding_after: padding_after.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -58759,24 +57485,14 @@ impl AeronPublicationImageConnection<CResource<aeron_publication_image_connectio
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_publication_image_connection_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_publication_image_connection_t)
-                );
-                let inst: aeron_publication_image_connection_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_publication_image_connection_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_publication_image_connection_t)
+        );
+        let value: aeron_publication_image_connection_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -59052,22 +57768,13 @@ impl AeronPublicationImageEntry<CResource<aeron_publication_image_entry_t>> {
     ) -> Result<Self, AeronCError> {
         let image_copy = image;
         let mapped_raw_log_copy = mapped_raw_log;
-        let r_constructor = ManagedCResource::<aeron_publication_image_entry_t>::new(
-            move |ctx_field| {
-                let inst = aeron_publication_image_entry_t {
-                    image: image.into(),
-                    mapped_raw_log: mapped_raw_log.into(),
-                    log_file_name: log_file_name.as_ptr(),
-                };
-                let inner_ptr: *mut aeron_publication_image_entry_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_publication_image_entry_t {
+            image: image.into(),
+            mapped_raw_log: mapped_raw_log.into(),
+            log_file_name: log_file_name.as_ptr(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -59077,24 +57784,14 @@ impl AeronPublicationImageEntry<CResource<aeron_publication_image_entry_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_publication_image_entry_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_publication_image_entry_t)
-                );
-                let inst: aeron_publication_image_entry_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_publication_image_entry_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_publication_image_entry_t)
+        );
+        let value: aeron_publication_image_entry_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -59378,24 +58075,14 @@ impl AeronPublicationImage<CResource<aeron_publication_image_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_publication_image_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_publication_image_t)
-                );
-                let inst: aeron_publication_image_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_publication_image_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_publication_image_t)
+        );
+        let value: aeron_publication_image_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -60330,21 +59017,12 @@ impl AeronPublicationLink<CResource<aeron_publication_link_t>> {
     #[doc = r" Pointer fields must refer to valid storage for every use of this struct."]
     pub unsafe fn new(resource: &AeronDriverManagedResource, registration_id: i64) -> Result<Self, AeronCError> {
         let resource_copy = resource;
-        let r_constructor = ManagedCResource::<aeron_publication_link_t>::new(
-            move |ctx_field| {
-                let inst = aeron_publication_link_t {
-                    resource: resource.into(),
-                    registration_id: registration_id.into(),
-                };
-                let inner_ptr: *mut aeron_publication_link_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_publication_link_t {
+            resource: resource.into(),
+            registration_id: registration_id.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -60354,24 +59032,14 @@ impl AeronPublicationLink<CResource<aeron_publication_link_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_publication_link_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_publication_link_t)
-                );
-                let inst: aeron_publication_link_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_publication_link_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_publication_link_t)
+        );
+        let value: aeron_publication_link_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -61233,54 +59901,35 @@ impl AeronRbDescriptor<CResource<aeron_rb_descriptor_t>> {
         consumer_heartbeat: i64,
         consumer_heartbeat_pad: [u8; 120usize],
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_rb_descriptor_t>::new(
-            move |ctx_field| {
-                let inst = aeron_rb_descriptor_t {
-                    begin_pad: begin_pad.into(),
-                    tail_position: tail_position.into(),
-                    tail_pad: tail_pad.into(),
-                    head_cache_position: head_cache_position.into(),
-                    head_cache_pad: head_cache_pad.into(),
-                    head_position: head_position.into(),
-                    head_pad: head_pad.into(),
-                    correlation_counter: correlation_counter.into(),
-                    correlation_counter_pad: correlation_counter_pad.into(),
-                    consumer_heartbeat: consumer_heartbeat.into(),
-                    consumer_heartbeat_pad: consumer_heartbeat_pad.into(),
-                };
-                let inner_ptr: *mut aeron_rb_descriptor_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_rb_descriptor_t {
+            begin_pad: begin_pad.into(),
+            tail_position: tail_position.into(),
+            tail_pad: tail_pad.into(),
+            head_cache_position: head_cache_position.into(),
+            head_cache_pad: head_cache_pad.into(),
+            head_position: head_position.into(),
+            head_pad: head_pad.into(),
+            correlation_counter: correlation_counter.into(),
+            correlation_counter_pad: correlation_counter_pad.into(),
+            consumer_heartbeat: consumer_heartbeat.into(),
+            consumer_heartbeat_pad: consumer_heartbeat_pad.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_rb_descriptor_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_rb_descriptor_t)
-                );
-                let inst: aeron_rb_descriptor_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_rb_descriptor_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_rb_descriptor_t)
+        );
+        let value: aeron_rb_descriptor_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -61516,45 +60165,26 @@ impl<S: ResourceStorage<aeron_rb_record_descriptor_t>> core::fmt::Debug for Aero
 impl AeronRbRecordDescriptor<CResource<aeron_rb_record_descriptor_t>> {
     #[inline]
     pub fn new(length: i32, msg_type_id: i32) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_rb_record_descriptor_t>::new(
-            move |ctx_field| {
-                let inst = aeron_rb_record_descriptor_t {
-                    length: length.into(),
-                    msg_type_id: msg_type_id.into(),
-                };
-                let inner_ptr: *mut aeron_rb_record_descriptor_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_rb_record_descriptor_t {
+            length: length.into(),
+            msg_type_id: msg_type_id.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_rb_record_descriptor_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_rb_record_descriptor_t)
-                );
-                let inst: aeron_rb_record_descriptor_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_rb_record_descriptor_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_rb_record_descriptor_t)
+        );
+        let value: aeron_rb_record_descriptor_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -61766,20 +60396,11 @@ impl AeronReceiveChannelEndpointEntry<CResource<aeron_receive_channel_endpoint_e
     #[doc = r" Pointer fields must refer to valid storage for every use of this struct."]
     pub unsafe fn new(endpoint: &AeronReceiveChannelEndpoint) -> Result<Self, AeronCError> {
         let endpoint_copy = endpoint;
-        let r_constructor = ManagedCResource::<aeron_receive_channel_endpoint_entry_t>::new(
-            move |ctx_field| {
-                let inst = aeron_receive_channel_endpoint_entry_t {
-                    endpoint: endpoint.into(),
-                };
-                let inner_ptr: *mut aeron_receive_channel_endpoint_entry_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_receive_channel_endpoint_entry_t {
+            endpoint: endpoint.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -61789,24 +60410,14 @@ impl AeronReceiveChannelEndpointEntry<CResource<aeron_receive_channel_endpoint_e
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_receive_channel_endpoint_entry_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_receive_channel_endpoint_entry_t)
-                );
-                let inst: aeron_receive_channel_endpoint_entry_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_receive_channel_endpoint_entry_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_receive_channel_endpoint_entry_t)
+        );
+        let value: aeron_receive_channel_endpoint_entry_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -62033,24 +60644,14 @@ impl AeronReceiveChannelEndpoint<CResource<aeron_receive_channel_endpoint_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_receive_channel_endpoint_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_receive_channel_endpoint_t)
-                );
-                let inst: aeron_receive_channel_endpoint_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_receive_channel_endpoint_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_receive_channel_endpoint_t)
+        );
+        let value: aeron_receive_channel_endpoint_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -63330,20 +61931,11 @@ impl AeronReceiveDestinationEntry<CResource<aeron_receive_destination_entry_t>> 
     #[doc = r" Pointer fields must refer to valid storage for every use of this struct."]
     pub unsafe fn new(destination: &AeronReceiveDestination) -> Result<Self, AeronCError> {
         let destination_copy = destination;
-        let r_constructor = ManagedCResource::<aeron_receive_destination_entry_t>::new(
-            move |ctx_field| {
-                let inst = aeron_receive_destination_entry_t {
-                    destination: destination.into(),
-                };
-                let inner_ptr: *mut aeron_receive_destination_entry_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_receive_destination_entry_t {
+            destination: destination.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -63353,24 +61945,14 @@ impl AeronReceiveDestinationEntry<CResource<aeron_receive_destination_entry_t>> 
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_receive_destination_entry_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_receive_destination_entry_t)
-                );
-                let inst: aeron_receive_destination_entry_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_receive_destination_entry_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_receive_destination_entry_t)
+        );
+        let value: aeron_receive_destination_entry_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -63587,24 +62169,14 @@ impl AeronReceiveDestination<CResource<aeron_receive_destination_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_receive_destination_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_receive_destination_t)
-                );
-                let inst: aeron_receive_destination_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_receive_destination_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_receive_destination_t)
+        );
+        let value: aeron_receive_destination_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -63870,48 +62442,29 @@ impl AeronRejectImageCommand<CResource<aeron_reject_image_command_t>> {
         reason_length: i32,
         reason_text: [u8; 1usize],
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_reject_image_command_t>::new(
-            move |ctx_field| {
-                let inst = aeron_reject_image_command_t {
-                    correlated: correlated.into(),
-                    image_correlation_id: image_correlation_id.into(),
-                    position: position.into(),
-                    reason_length: reason_length.into(),
-                    reason_text: reason_text.into(),
-                };
-                let inner_ptr: *mut aeron_reject_image_command_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_reject_image_command_t {
+            correlated: correlated.into(),
+            image_correlation_id: image_correlation_id.into(),
+            position: position.into(),
+            reason_length: reason_length.into(),
+            reason_text: reason_text.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_reject_image_command_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_reject_image_command_t)
-                );
-                let inst: aeron_reject_image_command_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_reject_image_command_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_reject_image_command_t)
+        );
+        let value: aeron_reject_image_command_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -64130,45 +62683,26 @@ impl AeronRemoveCounterCommand<CResource<aeron_remove_counter_command_t>> {
         correlated: AeronCorrelatedCommand<Inline<aeron_correlated_command_t>>,
         registration_id: i64,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_remove_counter_command_t>::new(
-            move |ctx_field| {
-                let inst = aeron_remove_counter_command_t {
-                    correlated: correlated.into(),
-                    registration_id: registration_id.into(),
-                };
-                let inner_ptr: *mut aeron_remove_counter_command_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_remove_counter_command_t {
+            correlated: correlated.into(),
+            registration_id: registration_id.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_remove_counter_command_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_remove_counter_command_t)
-                );
-                let inst: aeron_remove_counter_command_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_remove_counter_command_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_remove_counter_command_t)
+        );
+        let value: aeron_remove_counter_command_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -64377,46 +62911,27 @@ impl AeronRemovePublicationCommand<CResource<aeron_remove_publication_command_t>
         registration_id: i64,
         flags: u64,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_remove_publication_command_t>::new(
-            move |ctx_field| {
-                let inst = aeron_remove_publication_command_t {
-                    correlated: correlated.into(),
-                    registration_id: registration_id.into(),
-                    flags: flags.into(),
-                };
-                let inner_ptr: *mut aeron_remove_publication_command_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_remove_publication_command_t {
+            correlated: correlated.into(),
+            registration_id: registration_id.into(),
+            flags: flags.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_remove_publication_command_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_remove_publication_command_t)
-                );
-                let inst: aeron_remove_publication_command_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_remove_publication_command_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_remove_publication_command_t)
+        );
+        let value: aeron_remove_publication_command_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -64629,45 +63144,26 @@ impl AeronRemoveSubscriptionCommand<CResource<aeron_remove_subscription_command_
         correlated: AeronCorrelatedCommand<Inline<aeron_correlated_command_t>>,
         registration_id: i64,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_remove_subscription_command_t>::new(
-            move |ctx_field| {
-                let inst = aeron_remove_subscription_command_t {
-                    correlated: correlated.into(),
-                    registration_id: registration_id.into(),
-                };
-                let inner_ptr: *mut aeron_remove_subscription_command_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_remove_subscription_command_t {
+            correlated: correlated.into(),
+            registration_id: registration_id.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_remove_subscription_command_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_remove_subscription_command_t)
-                );
-                let inst: aeron_remove_subscription_command_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_remove_subscription_command_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_remove_subscription_command_t)
+        );
+        let value: aeron_remove_subscription_command_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -64872,46 +63368,27 @@ impl AeronResolutionHeaderIpv4<CResource<aeron_resolution_header_ipv4_t>> {
         addr: [u8; 4usize],
         name_length: i16,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_resolution_header_ipv4_t>::new(
-            move |ctx_field| {
-                let inst = aeron_resolution_header_ipv4_t {
-                    resolution_header: resolution_header.into(),
-                    addr: addr.into(),
-                    name_length: name_length.into(),
-                };
-                let inner_ptr: *mut aeron_resolution_header_ipv4_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_resolution_header_ipv4_t {
+            resolution_header: resolution_header.into(),
+            addr: addr.into(),
+            name_length: name_length.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_resolution_header_ipv4_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_resolution_header_ipv4_t)
-                );
-                let inst: aeron_resolution_header_ipv4_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_resolution_header_ipv4_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_resolution_header_ipv4_t)
+        );
+        let value: aeron_resolution_header_ipv4_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -65136,46 +63613,27 @@ impl AeronResolutionHeaderIpv6<CResource<aeron_resolution_header_ipv6_t>> {
         addr: [u8; 16usize],
         name_length: i16,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_resolution_header_ipv6_t>::new(
-            move |ctx_field| {
-                let inst = aeron_resolution_header_ipv6_t {
-                    resolution_header: resolution_header.into(),
-                    addr: addr.into(),
-                    name_length: name_length.into(),
-                };
-                let inner_ptr: *mut aeron_resolution_header_ipv6_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_resolution_header_ipv6_t {
+            resolution_header: resolution_header.into(),
+            addr: addr.into(),
+            name_length: name_length.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_resolution_header_ipv6_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_resolution_header_ipv6_t)
-                );
-                let inst: aeron_resolution_header_ipv6_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_resolution_header_ipv6_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_resolution_header_ipv6_t)
+        );
+        let value: aeron_resolution_header_ipv6_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -65394,47 +63852,28 @@ impl<S: ResourceStorage<aeron_resolution_header_t>> core::fmt::Debug for AeronRe
 impl AeronResolutionHeader<CResource<aeron_resolution_header_t>> {
     #[inline]
     pub fn new(res_type: i8, res_flags: u8, udp_port: u16, age_in_ms: i32) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_resolution_header_t>::new(
-            move |ctx_field| {
-                let inst = aeron_resolution_header_t {
-                    res_type: res_type.into(),
-                    res_flags: res_flags.into(),
-                    udp_port: udp_port.into(),
-                    age_in_ms: age_in_ms.into(),
-                };
-                let inner_ptr: *mut aeron_resolution_header_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_resolution_header_t {
+            res_type: res_type.into(),
+            res_flags: res_flags.into(),
+            udp_port: udp_port.into(),
+            age_in_ms: age_in_ms.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_resolution_header_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_resolution_header_t)
-                );
-                let inst: aeron_resolution_header_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_resolution_header_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_resolution_header_t)
+        );
+        let value: aeron_resolution_header_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -65644,47 +64083,28 @@ impl AeronResponseSetupHeader<CResource<aeron_response_setup_header_t>> {
         stream_id: i32,
         response_session_id: i32,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_response_setup_header_t>::new(
-            move |ctx_field| {
-                let inst = aeron_response_setup_header_t {
-                    frame_header: frame_header.into(),
-                    session_id: session_id.into(),
-                    stream_id: stream_id.into(),
-                    response_session_id: response_session_id.into(),
-                };
-                let inner_ptr: *mut aeron_response_setup_header_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_response_setup_header_t {
+            frame_header: frame_header.into(),
+            session_id: session_id.into(),
+            stream_id: stream_id.into(),
+            response_session_id: response_session_id.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_response_setup_header_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_response_setup_header_t)
-                );
-                let inst: aeron_response_setup_header_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_response_setup_header_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_response_setup_header_t)
+        );
+        let value: aeron_response_setup_header_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -65901,48 +64321,29 @@ impl AeronRetransmitAction<CResource<aeron_retransmit_action_t>> {
         length: usize,
         state: aeron_retransmit_action_state_t,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_retransmit_action_t>::new(
-            move |ctx_field| {
-                let inst = aeron_retransmit_action_t {
-                    expiry_ns: expiry_ns.into(),
-                    term_id: term_id.into(),
-                    term_offset: term_offset.into(),
-                    length: length.into(),
-                    state: state.into(),
-                };
-                let inner_ptr: *mut aeron_retransmit_action_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_retransmit_action_t {
+            expiry_ns: expiry_ns.into(),
+            term_id: term_id.into(),
+            term_offset: term_offset.into(),
+            length: length.into(),
+            state: state.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_retransmit_action_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_retransmit_action_t)
-                );
-                let inst: aeron_retransmit_action_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_retransmit_action_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_retransmit_action_t)
+        );
+        let value: aeron_retransmit_action_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -66165,27 +64566,18 @@ impl AeronRetransmitHandler<CResource<aeron_retransmit_handler_t>> {
         retransmit_overflow_counter: &mut i64,
     ) -> Result<Self, AeronCError> {
         let retransmit_action_pool_copy = retransmit_action_pool;
-        let r_constructor = ManagedCResource::<aeron_retransmit_handler_t>::new(
-            move |ctx_field| {
-                let inst = aeron_retransmit_handler_t {
-                    retransmit_action_pool: retransmit_action_pool.into(),
-                    delay_timeout_ns: delay_timeout_ns.into(),
-                    linger_timeout_ns: linger_timeout_ns.into(),
-                    invalid_packets_counter: invalid_packets_counter as *mut _,
-                    active_retransmit_count: active_retransmit_count.into(),
-                    has_group_semantics: has_group_semantics.into(),
-                    max_retransmits: max_retransmits.into(),
-                    retransmit_overflow_counter: retransmit_overflow_counter as *mut _,
-                };
-                let inner_ptr: *mut aeron_retransmit_handler_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_retransmit_handler_t {
+            retransmit_action_pool: retransmit_action_pool.into(),
+            delay_timeout_ns: delay_timeout_ns.into(),
+            linger_timeout_ns: linger_timeout_ns.into(),
+            invalid_packets_counter: invalid_packets_counter as *mut _,
+            active_retransmit_count: active_retransmit_count.into(),
+            has_group_semantics: has_group_semantics.into(),
+            max_retransmits: max_retransmits.into(),
+            retransmit_overflow_counter: retransmit_overflow_counter as *mut _,
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -66195,24 +64587,14 @@ impl AeronRetransmitHandler<CResource<aeron_retransmit_handler_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_retransmit_handler_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_retransmit_handler_t)
-                );
-                let inst: aeron_retransmit_handler_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_retransmit_handler_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_retransmit_handler_t)
+        );
+        let value: aeron_retransmit_handler_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -66399,7 +64781,7 @@ impl<S: ResourceStorage<aeron_retransmit_handler_t>> AeronRetransmitHandler<S> {
             if result >= 0 {
                 if let Some(__handler) = &resend {
                     if let Some(__inner) = self.inner.as_owned() {
-                        __inner.add_dependency(__handler.clone());
+                        __inner.add_shared_handler_dependency(__handler.clone());
                     }
                 }
             }
@@ -66469,7 +64851,7 @@ impl<S: ResourceStorage<aeron_retransmit_handler_t>> AeronRetransmitHandler<S> {
             if result >= 0 {
                 if let Some(__handler) = &resend {
                     if let Some(__inner) = self.inner.as_owned() {
-                        __inner.add_dependency(__handler.clone());
+                        __inner.add_shared_handler_dependency(__handler.clone());
                     }
                 }
             }
@@ -66665,49 +65047,30 @@ impl AeronRttmHeader<CResource<aeron_rttm_header_t>> {
         reception_delta: i64,
         receiver_id: i64,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_rttm_header_t>::new(
-            move |ctx_field| {
-                let inst = aeron_rttm_header_t {
-                    frame_header: frame_header.into(),
-                    session_id: session_id.into(),
-                    stream_id: stream_id.into(),
-                    echo_timestamp: echo_timestamp.into(),
-                    reception_delta: reception_delta.into(),
-                    receiver_id: receiver_id.into(),
-                };
-                let inner_ptr: *mut aeron_rttm_header_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_rttm_header_t {
+            frame_header: frame_header.into(),
+            session_id: session_id.into(),
+            stream_id: stream_id.into(),
+            echo_timestamp: echo_timestamp.into(),
+            reception_delta: reception_delta.into(),
+            receiver_id: receiver_id.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_rttm_header_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_rttm_header_t)
-                );
-                let inst: aeron_rttm_header_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_rttm_header_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_rttm_header_t)
+        );
+        let value: aeron_rttm_header_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -66923,20 +65286,11 @@ impl AeronSendChannelEndpointEntry<CResource<aeron_send_channel_endpoint_entry_t
     #[doc = r" Pointer fields must refer to valid storage for every use of this struct."]
     pub unsafe fn new(endpoint: &AeronSendChannelEndpoint) -> Result<Self, AeronCError> {
         let endpoint_copy = endpoint;
-        let r_constructor = ManagedCResource::<aeron_send_channel_endpoint_entry_t>::new(
-            move |ctx_field| {
-                let inst = aeron_send_channel_endpoint_entry_t {
-                    endpoint: endpoint.into(),
-                };
-                let inner_ptr: *mut aeron_send_channel_endpoint_entry_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_send_channel_endpoint_entry_t {
+            endpoint: endpoint.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -66946,24 +65300,14 @@ impl AeronSendChannelEndpointEntry<CResource<aeron_send_channel_endpoint_entry_t
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_send_channel_endpoint_entry_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_send_channel_endpoint_entry_t)
-                );
-                let inst: aeron_send_channel_endpoint_entry_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_send_channel_endpoint_entry_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_send_channel_endpoint_entry_t)
+        );
+        let value: aeron_send_channel_endpoint_entry_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -67182,24 +65526,14 @@ impl AeronSendChannelEndpoint<CResource<aeron_send_channel_endpoint_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_send_channel_endpoint_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_send_channel_endpoint_t)
-                );
-                let inst: aeron_send_channel_endpoint_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_send_channel_endpoint_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_send_channel_endpoint_t)
+        );
+        let value: aeron_send_channel_endpoint_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -67778,52 +66112,33 @@ impl AeronSetupHeader<CResource<aeron_setup_header_t>> {
         mtu: i32,
         ttl: i32,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_setup_header_t>::new(
-            move |ctx_field| {
-                let inst = aeron_setup_header_t {
-                    frame_header: frame_header.into(),
-                    term_offset: term_offset.into(),
-                    session_id: session_id.into(),
-                    stream_id: stream_id.into(),
-                    initial_term_id: initial_term_id.into(),
-                    active_term_id: active_term_id.into(),
-                    term_length: term_length.into(),
-                    mtu: mtu.into(),
-                    ttl: ttl.into(),
-                };
-                let inner_ptr: *mut aeron_setup_header_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_setup_header_t {
+            frame_header: frame_header.into(),
+            term_offset: term_offset.into(),
+            session_id: session_id.into(),
+            stream_id: stream_id.into(),
+            initial_term_id: initial_term_id.into(),
+            active_term_id: active_term_id.into(),
+            term_length: term_length.into(),
+            mtu: mtu.into(),
+            ttl: ttl.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_setup_header_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_setup_header_t)
-                );
-                let inst: aeron_setup_header_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_setup_header_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_setup_header_t)
+        );
+        let value: aeron_setup_header_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -68064,27 +66379,18 @@ impl AeronSpscConcurrentArrayQueue<CResource<aeron_spsc_concurrent_array_queue_t
         mask: usize,
         buffer: *mut *mut ::std::os::raw::c_void,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_spsc_concurrent_array_queue_t>::new(
-            move |ctx_field| {
-                let inst = aeron_spsc_concurrent_array_queue_t {
-                    padding1: padding1.into(),
-                    producer: producer.into(),
-                    padding2: padding2.into(),
-                    consumer: consumer.into(),
-                    padding3: padding3.into(),
-                    capacity: capacity.into(),
-                    mask: mask.into(),
-                    buffer: buffer.into(),
-                };
-                let inner_ptr: *mut aeron_spsc_concurrent_array_queue_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_spsc_concurrent_array_queue_t {
+            padding1: padding1.into(),
+            producer: producer.into(),
+            padding2: padding2.into(),
+            consumer: consumer.into(),
+            padding3: padding3.into(),
+            capacity: capacity.into(),
+            mask: mask.into(),
+            buffer: buffer.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -68094,24 +66400,14 @@ impl AeronSpscConcurrentArrayQueue<CResource<aeron_spsc_concurrent_array_queue_t
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_spsc_concurrent_array_queue_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_spsc_concurrent_array_queue_t)
-                );
-                let inst: aeron_spsc_concurrent_array_queue_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_spsc_concurrent_array_queue_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_spsc_concurrent_array_queue_t)
+        );
+        let value: aeron_spsc_concurrent_array_queue_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -68368,23 +66664,14 @@ impl AeronSpscRb<CResource<aeron_spsc_rb_t>> {
         max_message_length: usize,
     ) -> Result<Self, AeronCError> {
         let descriptor_copy = descriptor;
-        let r_constructor = ManagedCResource::<aeron_spsc_rb_t>::new(
-            move |ctx_field| {
-                let inst = aeron_spsc_rb_t {
-                    buffer: buffer.into(),
-                    descriptor: descriptor.into(),
-                    capacity: capacity.into(),
-                    max_message_length: max_message_length.into(),
-                };
-                let inner_ptr: *mut aeron_spsc_rb_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_spsc_rb_t {
+            buffer: buffer.into(),
+            descriptor: descriptor.into(),
+            capacity: capacity.into(),
+            max_message_length: max_message_length.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -68394,21 +66681,11 @@ impl AeronSpscRb<CResource<aeron_spsc_rb_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_spsc_rb_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!("creating zeroed empty resource on heap {}", stringify!(aeron_spsc_rb_t));
-                let inst: aeron_spsc_rb_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_spsc_rb_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!("creating zeroed empty resource on heap {}", stringify!(aeron_spsc_rb_t));
+        let value: aeron_spsc_rb_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -68958,46 +67235,27 @@ impl AeronStaticCounterCommand<CResource<aeron_static_counter_command_t>> {
         registration_id: i64,
         type_id: i32,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_static_counter_command_t>::new(
-            move |ctx_field| {
-                let inst = aeron_static_counter_command_t {
-                    correlated: correlated.into(),
-                    registration_id: registration_id.into(),
-                    type_id: type_id.into(),
-                };
-                let inner_ptr: *mut aeron_static_counter_command_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_static_counter_command_t {
+            correlated: correlated.into(),
+            registration_id: registration_id.into(),
+            type_id: type_id.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_static_counter_command_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_static_counter_command_t)
-                );
-                let inst: aeron_static_counter_command_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_static_counter_command_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_static_counter_command_t)
+        );
+        let value: aeron_static_counter_command_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -69203,45 +67461,26 @@ impl<S: ResourceStorage<aeron_static_counter_response_t>> core::fmt::Debug for A
 impl AeronStaticCounterResponse<CResource<aeron_static_counter_response_t>> {
     #[inline]
     pub fn new(correlation_id: i64, counter_id: i32) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_static_counter_response_t>::new(
-            move |ctx_field| {
-                let inst = aeron_static_counter_response_t {
-                    correlation_id: correlation_id.into(),
-                    counter_id: counter_id.into(),
-                };
-                let inner_ptr: *mut aeron_static_counter_response_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_static_counter_response_t {
+            correlation_id: correlation_id.into(),
+            counter_id: counter_id.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_static_counter_response_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_static_counter_response_t)
-                );
-                let inst: aeron_static_counter_response_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_static_counter_response_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_static_counter_response_t)
+        );
+        let value: aeron_static_counter_response_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -69455,50 +67694,31 @@ impl AeronStatusMessageHeader<CResource<aeron_status_message_header_t>> {
         receiver_window: i32,
         receiver_id: i64,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_status_message_header_t>::new(
-            move |ctx_field| {
-                let inst = aeron_status_message_header_t {
-                    frame_header: frame_header.into(),
-                    session_id: session_id.into(),
-                    stream_id: stream_id.into(),
-                    consumption_term_id: consumption_term_id.into(),
-                    consumption_term_offset: consumption_term_offset.into(),
-                    receiver_window: receiver_window.into(),
-                    receiver_id: receiver_id.into(),
-                };
-                let inner_ptr: *mut aeron_status_message_header_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_status_message_header_t {
+            frame_header: frame_header.into(),
+            session_id: session_id.into(),
+            stream_id: stream_id.into(),
+            consumption_term_id: consumption_term_id.into(),
+            consumption_term_offset: consumption_term_offset.into(),
+            receiver_window: receiver_window.into(),
+            receiver_id: receiver_id.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_status_message_header_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_status_message_header_t)
-                );
-                let inst: aeron_status_message_header_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_status_message_header_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_status_message_header_t)
+        );
+        let value: aeron_status_message_header_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -69758,44 +67978,25 @@ impl<S: ResourceStorage<aeron_status_message_optional_header_t>> core::fmt::Debu
 impl AeronStatusMessageOptionalHeader<CResource<aeron_status_message_optional_header_t>> {
     #[inline]
     pub fn new(group_tag: i64) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_status_message_optional_header_t>::new(
-            move |ctx_field| {
-                let inst = aeron_status_message_optional_header_t {
-                    group_tag: group_tag.into(),
-                };
-                let inner_ptr: *mut aeron_status_message_optional_header_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_status_message_optional_header_t {
+            group_tag: group_tag.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_status_message_optional_header_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_status_message_optional_header_t)
-                );
-                let inst: aeron_status_message_optional_header_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_status_message_optional_header_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_status_message_optional_header_t)
+        );
+        let value: aeron_status_message_optional_header_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -69994,46 +68195,27 @@ impl AeronStrToPtrHashMapKey<CResource<aeron_str_to_ptr_hash_map_key_t>> {
     #[doc = r" # Safety"]
     #[doc = r" Pointer fields must refer to valid storage for every use of this struct."]
     pub unsafe fn new(str_: &std::ffi::CStr, hash_code: u64, str_length: usize) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_str_to_ptr_hash_map_key_t>::new(
-            move |ctx_field| {
-                let inst = aeron_str_to_ptr_hash_map_key_t {
-                    str_: str_.as_ptr(),
-                    hash_code: hash_code.into(),
-                    str_length: str_length.into(),
-                };
-                let inner_ptr: *mut aeron_str_to_ptr_hash_map_key_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_str_to_ptr_hash_map_key_t {
+            str_: str_.as_ptr(),
+            hash_code: hash_code.into(),
+            str_length: str_length.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_str_to_ptr_hash_map_key_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_str_to_ptr_hash_map_key_t)
-                );
-                let inst: aeron_str_to_ptr_hash_map_key_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_str_to_ptr_hash_map_key_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_str_to_ptr_hash_map_key_t)
+        );
+        let value: aeron_str_to_ptr_hash_map_key_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -70268,25 +68450,16 @@ impl AeronStrToPtrHashMap<CResource<aeron_str_to_ptr_hash_map_t>> {
         resize_threshold: usize,
     ) -> Result<Self, AeronCError> {
         let keys_copy = keys;
-        let r_constructor = ManagedCResource::<aeron_str_to_ptr_hash_map_t>::new(
-            move |ctx_field| {
-                let inst = aeron_str_to_ptr_hash_map_t {
-                    keys: keys.into(),
-                    values: values.into(),
-                    load_factor: load_factor.into(),
-                    capacity: capacity.into(),
-                    size: size.into(),
-                    resize_threshold: resize_threshold.into(),
-                };
-                let inner_ptr: *mut aeron_str_to_ptr_hash_map_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_str_to_ptr_hash_map_t {
+            keys: keys.into(),
+            values: values.into(),
+            load_factor: load_factor.into(),
+            capacity: capacity.into(),
+            size: size.into(),
+            resize_threshold: resize_threshold.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -70296,24 +68469,14 @@ impl AeronStrToPtrHashMap<CResource<aeron_str_to_ptr_hash_map_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_str_to_ptr_hash_map_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_str_to_ptr_hash_map_t)
-                );
-                let inst: aeron_str_to_ptr_hash_map_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_str_to_ptr_hash_map_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_str_to_ptr_hash_map_t)
+        );
+        let value: aeron_str_to_ptr_hash_map_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -70567,48 +68730,29 @@ impl AeronStreamPositionCounterKeyLayout<CResource<aeron_stream_position_counter
         channel_length: i32,
         channel: [::std::os::raw::c_char; 92usize],
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_stream_position_counter_key_layout_t>::new(
-            move |ctx_field| {
-                let inst = aeron_stream_position_counter_key_layout_t {
-                    registration_id: registration_id.into(),
-                    session_id: session_id.into(),
-                    stream_id: stream_id.into(),
-                    channel_length: channel_length.into(),
-                    channel: channel.into(),
-                };
-                let inner_ptr: *mut aeron_stream_position_counter_key_layout_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_stream_position_counter_key_layout_t {
+            registration_id: registration_id.into(),
+            session_id: session_id.into(),
+            stream_id: stream_id.into(),
+            channel_length: channel_length.into(),
+            channel: channel.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_stream_position_counter_key_layout_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_stream_position_counter_key_layout_t)
-                );
-                let inst: aeron_stream_position_counter_key_layout_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_stream_position_counter_key_layout_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_stream_position_counter_key_layout_t)
+        );
+        let value: aeron_stream_position_counter_key_layout_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -70829,21 +68973,12 @@ impl AeronSubscribableListEntry<CResource<aeron_subscribable_list_entry_t>> {
     #[doc = r" Pointer fields must refer to valid storage for every use of this struct."]
     pub unsafe fn new(counter_id: i32, subscribable: &AeronSubscribable) -> Result<Self, AeronCError> {
         let subscribable_copy = subscribable;
-        let r_constructor = ManagedCResource::<aeron_subscribable_list_entry_t>::new(
-            move |ctx_field| {
-                let inst = aeron_subscribable_list_entry_t {
-                    counter_id: counter_id.into(),
-                    subscribable: subscribable.into(),
-                };
-                let inner_ptr: *mut aeron_subscribable_list_entry_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_subscribable_list_entry_t {
+            counter_id: counter_id.into(),
+            subscribable: subscribable.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -70853,24 +68988,14 @@ impl AeronSubscribableListEntry<CResource<aeron_subscribable_list_entry_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_subscribable_list_entry_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_subscribable_list_entry_t)
-                );
-                let inst: aeron_subscribable_list_entry_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_subscribable_list_entry_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_subscribable_list_entry_t)
+        );
+        let value: aeron_subscribable_list_entry_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -71100,27 +69225,18 @@ impl AeronSubscribable<CResource<aeron_subscribable_t>> {
         clientd: *mut ::std::os::raw::c_void,
     ) -> Result<Self, AeronCError> {
         let array_copy = array;
-        let r_constructor = ManagedCResource::<aeron_subscribable_t>::new(
-            move |ctx_field| {
-                let inst = aeron_subscribable_t {
-                    correlation_id: correlation_id.into(),
-                    length: length.into(),
-                    capacity: capacity.into(),
-                    array: array.into(),
-                    inactive_count: inactive_count.into(),
-                    add_position_hook_func: add_position_hook_func.into(),
-                    remove_position_hook_func: remove_position_hook_func.into(),
-                    clientd: clientd.into(),
-                };
-                let inner_ptr: *mut aeron_subscribable_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_subscribable_t {
+            correlation_id: correlation_id.into(),
+            length: length.into(),
+            capacity: capacity.into(),
+            array: array.into(),
+            inactive_count: inactive_count.into(),
+            add_position_hook_func: add_position_hook_func.into(),
+            remove_position_hook_func: remove_position_hook_func.into(),
+            clientd: clientd.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -71130,24 +69246,14 @@ impl AeronSubscribable<CResource<aeron_subscribable_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_subscribable_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_subscribable_t)
-                );
-                let inst: aeron_subscribable_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_subscribable_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_subscribable_t)
+        );
+        let value: aeron_subscribable_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -71491,47 +69597,28 @@ impl AeronSubscriptionCommand<CResource<aeron_subscription_command_t>> {
         stream_id: i32,
         channel_length: i32,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_subscription_command_t>::new(
-            move |ctx_field| {
-                let inst = aeron_subscription_command_t {
-                    correlated: correlated.into(),
-                    registration_correlation_id: registration_correlation_id.into(),
-                    stream_id: stream_id.into(),
-                    channel_length: channel_length.into(),
-                };
-                let inner_ptr: *mut aeron_subscription_command_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_subscription_command_t {
+            correlated: correlated.into(),
+            registration_correlation_id: registration_correlation_id.into(),
+            stream_id: stream_id.into(),
+            channel_length: channel_length.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_subscription_command_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_subscription_command_t)
-                );
-                let inst: aeron_subscription_command_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_subscription_command_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_subscription_command_t)
+        );
+        let value: aeron_subscription_command_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -71753,25 +69840,16 @@ impl AeronSubscriptionConstants<CResource<aeron_subscription_constants_t>> {
         stream_id: i32,
         channel_status_indicator_id: i32,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_subscription_constants_t>::new(
-            move |ctx_field| {
-                let inst = aeron_subscription_constants_t {
-                    channel: channel.as_ptr(),
-                    on_available_image: on_available_image.into(),
-                    on_unavailable_image: on_unavailable_image.into(),
-                    registration_id: registration_id.into(),
-                    stream_id: stream_id.into(),
-                    channel_status_indicator_id: channel_status_indicator_id.into(),
-                };
-                let inner_ptr: *mut aeron_subscription_constants_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_subscription_constants_t {
+            channel: channel.as_ptr(),
+            on_available_image: on_available_image.into(),
+            on_unavailable_image: on_unavailable_image.into(),
+            registration_id: registration_id.into(),
+            stream_id: stream_id.into(),
+            channel_status_indicator_id: channel_status_indicator_id.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -71781,24 +69859,14 @@ impl AeronSubscriptionConstants<CResource<aeron_subscription_constants_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_subscription_constants_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_subscription_constants_t)
-                );
-                let inst: aeron_subscription_constants_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_subscription_constants_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_subscription_constants_t)
+        );
+        let value: aeron_subscription_constants_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -72056,37 +70124,28 @@ impl AeronSubscriptionLink<CResource<aeron_subscription_link_t>> {
     ) -> Result<Self, AeronCError> {
         let endpoint_copy = endpoint;
         let spy_channel_copy = spy_channel;
-        let r_constructor = ManagedCResource::<aeron_subscription_link_t>::new(
-            move |ctx_field| {
-                let inst = aeron_subscription_link_t {
-                    channel: channel.into(),
-                    is_tether: is_tether.into(),
-                    is_sparse: is_sparse.into(),
-                    is_reliable: is_reliable.into(),
-                    is_rejoin: is_rejoin.into(),
-                    has_session_id: has_session_id.into(),
-                    is_response: is_response.into(),
-                    is_setup_complete: is_setup_complete.into(),
-                    setup_status: setup_status.into(),
-                    group: group.into(),
-                    stream_id: stream_id.into(),
-                    session_id: session_id.into(),
-                    channel_length: channel_length.into(),
-                    registration_id: registration_id.into(),
-                    client_id: client_id.into(),
-                    endpoint: endpoint.into(),
-                    spy_channel: spy_channel.into(),
-                    subscribable_list: subscribable_list.into(),
-                };
-                let inner_ptr: *mut aeron_subscription_link_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_subscription_link_t {
+            channel: channel.into(),
+            is_tether: is_tether.into(),
+            is_sparse: is_sparse.into(),
+            is_reliable: is_reliable.into(),
+            is_rejoin: is_rejoin.into(),
+            has_session_id: has_session_id.into(),
+            is_response: is_response.into(),
+            is_setup_complete: is_setup_complete.into(),
+            setup_status: setup_status.into(),
+            group: group.into(),
+            stream_id: stream_id.into(),
+            session_id: session_id.into(),
+            channel_length: channel_length.into(),
+            registration_id: registration_id.into(),
+            client_id: client_id.into(),
+            endpoint: endpoint.into(),
+            spy_channel: spy_channel.into(),
+            subscribable_list: subscribable_list.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -72096,24 +70155,14 @@ impl AeronSubscriptionLink<CResource<aeron_subscription_link_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_subscription_link_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_subscription_link_t)
-                );
-                let inst: aeron_subscription_link_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_subscription_link_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_subscription_link_t)
+        );
+        let value: aeron_subscription_link_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -72433,45 +70482,26 @@ impl<S: ResourceStorage<aeron_subscription_ready_t>> core::fmt::Debug for AeronS
 impl AeronSubscriptionReady<CResource<aeron_subscription_ready_t>> {
     #[inline]
     pub fn new(correlation_id: i64, channel_status_indicator_id: i32) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_subscription_ready_t>::new(
-            move |ctx_field| {
-                let inst = aeron_subscription_ready_t {
-                    correlation_id: correlation_id.into(),
-                    channel_status_indicator_id: channel_status_indicator_id.into(),
-                };
-                let inner_ptr: *mut aeron_subscription_ready_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_subscription_ready_t {
+            correlation_id: correlation_id.into(),
+            channel_status_indicator_id: channel_status_indicator_id.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_subscription_ready_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_subscription_ready_t)
-                );
-                let inst: aeron_subscription_ready_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_subscription_ready_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_subscription_ready_t)
+        );
+        let value: aeron_subscription_ready_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -73293,22 +71323,33 @@ impl<S: ResourceStorage<aeron_subscription_t>> AeronSubscription<S> {
     #[doc = "# Parameters\n \n - `address` buffer to hold the resolved endooint."]
     #[doc = " \n# Return\n -1 on error, 0 if address not found, 1 if address is found."]
     #[doc = " @see aeron_subscription_local_`Sockaddr`s"]
-    #[doc = "NOTE: allocation friendly method, the string capacity must be set as it will truncate string to capacity it will never grow the string. So if you pass String::new() it will write 0 chars"]
+    #[doc = "Writes into the String's existing capacity. Truncates at a UTF-8 boundary and never grows the allocation."]
     pub fn resolved_endpoint_into(&self, dst_truncate_to_capacity: &mut String) -> Result<i32, AeronCError> {
         let capacity = dst_truncate_to_capacity.capacity();
         let vec = unsafe { dst_truncate_to_capacity.as_mut_vec() };
         vec.clear();
-        vec.resize(capacity, 0);
-        let result = self.resolved_endpoint(&mut vec[..]);
-        let len = match result {
-            Ok(_) => {
-                let len = vec.iter().position(|&b| b == 0).unwrap_or(capacity);
-                std::str::from_utf8(&vec[..len]).map_or_else(|e| e.valid_up_to(), |s| s.len())
-            }
-            Err(_) => 0,
+        let buffer = vec.as_mut_ptr().cast::<std::os::raw::c_char>();
+        if capacity > 0 {
+            unsafe { buffer.write(0) };
+        }
+        let code = unsafe { aeron_subscription_resolved_endpoint(self.get_inner(), buffer, capacity) };
+        #[cfg(feature = "log-c-bindings")]
+        log::info!(
+            "{}({:p}, {capacity}) -> {code}",
+            stringify!(aeron_subscription_resolved_endpoint),
+            buffer
+        );
+        if code < 0 {
+            return Err(AeronCError::from_code(code));
+        }
+        let valid = if capacity == 0 {
+            0
+        } else {
+            let bytes = unsafe { std::ffi::CStr::from_ptr(buffer) }.to_bytes();
+            std::str::from_utf8(bytes).map_or_else(|e| e.valid_up_to(), str::len)
         };
-        vec.truncate(len);
-        result
+        unsafe { vec.set_len(valid) };
+        Ok(code)
     }
     #[inline]
     #[doc = "Retrieves the channel URI for this subscription with any wildcard ports filled in. If the channel is not UDP or"]
@@ -73368,7 +71409,7 @@ impl<S: ResourceStorage<aeron_subscription_t>> AeronSubscription<S> {
     #[doc = " on a per key basis, so if the buffer was truncated before writing completed, it will only include the byte count up"]
     #[doc = " to the key that overflowed. However, the invariant that if the number returned >= uri_len, then output will have been"]
     #[doc = " truncated."]
-    #[doc = "NOTE: allocation friendly method, the string capacity must be set as it will truncate string to capacity it will never grow the string. So if you pass String::new() it will write 0 chars"]
+    #[doc = "Writes into the String's existing capacity. Truncates at a UTF-8 boundary and never grows the allocation."]
     pub fn try_resolve_channel_endpoint_port_into(
         &self,
         dst_truncate_to_capacity: &mut String,
@@ -73376,17 +71417,28 @@ impl<S: ResourceStorage<aeron_subscription_t>> AeronSubscription<S> {
         let capacity = dst_truncate_to_capacity.capacity();
         let vec = unsafe { dst_truncate_to_capacity.as_mut_vec() };
         vec.clear();
-        vec.resize(capacity, 0);
-        let result = self.try_resolve_channel_endpoint_port(&mut vec[..]);
-        let len = match result {
-            Ok(_) => {
-                let len = vec.iter().position(|&b| b == 0).unwrap_or(capacity);
-                std::str::from_utf8(&vec[..len]).map_or_else(|e| e.valid_up_to(), |s| s.len())
-            }
-            Err(_) => 0,
+        let buffer = vec.as_mut_ptr().cast::<std::os::raw::c_char>();
+        if capacity > 0 {
+            unsafe { buffer.write(0) };
+        }
+        let code = unsafe { aeron_subscription_try_resolve_channel_endpoint_port(self.get_inner(), buffer, capacity) };
+        #[cfg(feature = "log-c-bindings")]
+        log::info!(
+            "{}({:p}, {capacity}) -> {code}",
+            stringify!(aeron_subscription_try_resolve_channel_endpoint_port),
+            buffer
+        );
+        if code < 0 {
+            return Err(AeronCError::from_code(code));
+        }
+        let valid = if capacity == 0 {
+            0
+        } else {
+            let bytes = unsafe { std::ffi::CStr::from_ptr(buffer) }.to_bytes();
+            std::str::from_utf8(bytes).map_or_else(|e| e.valid_up_to(), str::len)
         };
-        vec.truncate(len);
-        result
+        unsafe { vec.set_len(valid) };
+        Ok(code)
     }
     #[doc = r" Borrow this handle without cloning its owner."]
     #[inline(always)]
@@ -73590,45 +71642,26 @@ impl AeronSystemCounter<CResource<aeron_system_counter_t>> {
     #[doc = r" # Safety"]
     #[doc = r" Pointer fields must refer to valid storage for every use of this struct."]
     pub unsafe fn new(label: &std::ffi::CStr, id: i32) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_system_counter_t>::new(
-            move |ctx_field| {
-                let inst = aeron_system_counter_t {
-                    label: label.as_ptr(),
-                    id: id.into(),
-                };
-                let inner_ptr: *mut aeron_system_counter_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_system_counter_t {
+            label: label.as_ptr(),
+            id: id.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_system_counter_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_system_counter_t)
-                );
-                let inst: aeron_system_counter_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_system_counter_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_system_counter_t)
+        );
+        let value: aeron_system_counter_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -73835,20 +71868,11 @@ impl AeronSystemCounters<CResource<aeron_system_counters_t>> {
     #[doc = r" Pointer fields must refer to valid storage for every use of this struct."]
     pub unsafe fn new(manager: &AeronCountersManager) -> Result<Self, AeronCError> {
         let manager_copy = manager;
-        let r_constructor = ManagedCResource::<aeron_system_counters_t>::new(
-            move |ctx_field| {
-                let inst = aeron_system_counters_t {
-                    manager: manager.into(),
-                };
-                let inner_ptr: *mut aeron_system_counters_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_system_counters_t {
+            manager: manager.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -73858,24 +71882,14 @@ impl AeronSystemCounters<CResource<aeron_system_counters_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_system_counters_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_system_counters_t)
-                );
-                let inst: aeron_system_counters_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_system_counters_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_system_counters_t)
+        );
+        let value: aeron_system_counters_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -74516,6 +72530,13 @@ impl Aeron {
                 unsafe { std::ffi::CStr::from_ptr(result).to_str().unwrap_or("") }
             }
         }
+    }
+    #[doc = r" Copy native text into `destination`, reusing its allocation."]
+    #[doc = r" The String grows if needed. Null or invalid UTF-8 text becomes empty."]
+    #[inline]
+    pub fn errmsg_into(destination: &mut String) {
+        let result = unsafe { aeron_errmsg() };
+        unsafe { copy_native_text(result, destination) };
     }
     #[doc = r" Copy the native text into an owned string. This allocates for nonempty text."]
     #[inline]
@@ -76969,7 +74990,7 @@ impl<S: ResourceStorage<aeron_t>> Aeron<S> {
             if result >= 0 {
                 if let Some(__handler) = &on_complete {
                     if let Some(__inner) = self.inner.as_owned() {
-                        __inner.add_dependency(__handler.clone());
+                        __inner.add_shared_handler_dependency(__handler.clone());
                     }
                 }
             }
@@ -77083,7 +75104,7 @@ impl<S: ResourceStorage<aeron_t>> Aeron<S> {
             if result >= 0 {
                 if let Some(__handler) = &on_complete {
                     if let Some(__inner) = self.inner.as_owned() {
-                        __inner.add_dependency(__handler.clone());
+                        __inner.add_shared_handler_dependency(__handler.clone());
                     }
                 }
             }
@@ -77194,7 +75215,7 @@ impl<S: ResourceStorage<aeron_t>> Aeron<S> {
             if result >= 0 {
                 if let Some(__handler) = &on_complete {
                     if let Some(__inner) = self.inner.as_owned() {
-                        __inner.add_dependency(__handler.clone());
+                        __inner.add_shared_handler_dependency(__handler.clone());
                     }
                 }
             }
@@ -77331,7 +75352,7 @@ impl<S: ResourceStorage<aeron_t>> Aeron<S> {
             if result >= 0 {
                 if let Some(__handler) = &on_complete {
                     if let Some(__inner) = self.inner.as_owned() {
-                        __inner.add_dependency(__handler.clone());
+                        __inner.add_shared_handler_dependency(__handler.clone());
                     }
                 }
             }
@@ -77698,45 +75719,26 @@ impl AeronTerminateDriverCommand<CResource<aeron_terminate_driver_command_t>> {
         correlated: AeronCorrelatedCommand<Inline<aeron_correlated_command_t>>,
         token_length: i32,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_terminate_driver_command_t>::new(
-            move |ctx_field| {
-                let inst = aeron_terminate_driver_command_t {
-                    correlated: correlated.into(),
-                    token_length: token_length.into(),
-                };
-                let inner_ptr: *mut aeron_terminate_driver_command_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_terminate_driver_command_t {
+            correlated: correlated.into(),
+            token_length: token_length.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_terminate_driver_command_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_terminate_driver_command_t)
-                );
-                let inst: aeron_terminate_driver_command_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_terminate_driver_command_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_terminate_driver_command_t)
+        );
+        let value: aeron_terminate_driver_command_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -77950,26 +75952,17 @@ impl AeronTetherablePosition<CResource<aeron_tetherable_position_t>> {
         is_tether: bool,
         is_rejoin: bool,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_tetherable_position_t>::new(
-            move |ctx_field| {
-                let inst = aeron_tetherable_position_t {
-                    value_addr: value_addr as *mut _,
-                    subscription_registration_id: subscription_registration_id.into(),
-                    time_of_last_update_ns: time_of_last_update_ns.into(),
-                    state: state.into(),
-                    counter_id: counter_id.into(),
-                    is_tether: is_tether.into(),
-                    is_rejoin: is_rejoin.into(),
-                };
-                let inner_ptr: *mut aeron_tetherable_position_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_tetherable_position_t {
+            value_addr: value_addr as *mut _,
+            subscription_registration_id: subscription_registration_id.into(),
+            time_of_last_update_ns: time_of_last_update_ns.into(),
+            state: state.into(),
+            counter_id: counter_id.into(),
+            is_tether: is_tether.into(),
+            is_rejoin: is_rejoin.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -77979,24 +75972,14 @@ impl AeronTetherablePosition<CResource<aeron_tetherable_position_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_tetherable_position_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_tetherable_position_t)
-                );
-                let inst: aeron_tetherable_position_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_tetherable_position_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_tetherable_position_t)
+        );
+        let value: aeron_tetherable_position_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -78220,21 +76203,12 @@ impl AeronUdpChannelAsyncParse<CResource<aeron_udp_channel_async_parse_t>> {
     #[doc = r" Pointer fields must refer to valid storage for every use of this struct."]
     pub unsafe fn new(channel: &AeronUdpChannel, is_destination: bool) -> Result<Self, AeronCError> {
         let channel_copy = channel;
-        let r_constructor = ManagedCResource::<aeron_udp_channel_async_parse_t>::new(
-            move |ctx_field| {
-                let inst = aeron_udp_channel_async_parse_t {
-                    channel: channel.into(),
-                    is_destination: is_destination.into(),
-                };
-                let inner_ptr: *mut aeron_udp_channel_async_parse_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_udp_channel_async_parse_t {
+            channel: channel.into(),
+            is_destination: is_destination.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -78244,24 +76218,14 @@ impl AeronUdpChannelAsyncParse<CResource<aeron_udp_channel_async_parse_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_udp_channel_async_parse_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_udp_channel_async_parse_t)
-                );
-                let inst: aeron_udp_channel_async_parse_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_udp_channel_async_parse_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_udp_channel_async_parse_t)
+        );
+        let value: aeron_udp_channel_async_parse_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -78482,23 +76446,14 @@ impl AeronUdpChannelDataPaths<CResource<aeron_udp_channel_data_paths_t>> {
     ) -> Result<Self, AeronCError> {
         let outgoing_interceptors_copy = outgoing_interceptors;
         let incoming_interceptors_copy = incoming_interceptors;
-        let r_constructor = ManagedCResource::<aeron_udp_channel_data_paths_t>::new(
-            move |ctx_field| {
-                let inst = aeron_udp_channel_data_paths_t {
-                    outgoing_interceptors: outgoing_interceptors.into(),
-                    incoming_interceptors: incoming_interceptors.into(),
-                    send_func: send_func.into(),
-                    recv_func: recv_func.into(),
-                };
-                let inner_ptr: *mut aeron_udp_channel_data_paths_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_udp_channel_data_paths_t {
+            outgoing_interceptors: outgoing_interceptors.into(),
+            incoming_interceptors: incoming_interceptors.into(),
+            send_func: send_func.into(),
+            recv_func: recv_func.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -78508,24 +76463,14 @@ impl AeronUdpChannelDataPaths<CResource<aeron_udp_channel_data_paths_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_udp_channel_data_paths_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_udp_channel_data_paths_t)
-                );
-                let inst: aeron_udp_channel_data_paths_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_udp_channel_data_paths_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_udp_channel_data_paths_t)
+        );
+        let value: aeron_udp_channel_data_paths_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -79044,26 +76989,17 @@ impl AeronUdpChannelIncomingInterceptor<CResource<aeron_udp_channel_incoming_int
         next_interceptor: &AeronUdpChannelIncomingInterceptor,
     ) -> Result<Self, AeronCError> {
         let next_interceptor_copy = next_interceptor;
-        let r_constructor = ManagedCResource::<aeron_udp_channel_incoming_interceptor_t>::new(
-            move |ctx_field| {
-                let inst = aeron_udp_channel_incoming_interceptor_t {
-                    interceptor_state: interceptor_state.into(),
-                    incoming_func: incoming_func.into(),
-                    close_func: close_func.into(),
-                    incoming_transport_notification_func: incoming_transport_notification_func.into(),
-                    incoming_publication_notification_func: incoming_publication_notification_func.into(),
-                    incoming_image_notification_func: incoming_image_notification_func.into(),
-                    next_interceptor: next_interceptor.into(),
-                };
-                let inner_ptr: *mut aeron_udp_channel_incoming_interceptor_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_udp_channel_incoming_interceptor_t {
+            interceptor_state: interceptor_state.into(),
+            incoming_func: incoming_func.into(),
+            close_func: close_func.into(),
+            incoming_transport_notification_func: incoming_transport_notification_func.into(),
+            incoming_publication_notification_func: incoming_publication_notification_func.into(),
+            incoming_image_notification_func: incoming_image_notification_func.into(),
+            next_interceptor: next_interceptor.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -79073,24 +77009,14 @@ impl AeronUdpChannelIncomingInterceptor<CResource<aeron_udp_channel_incoming_int
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_udp_channel_incoming_interceptor_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_udp_channel_incoming_interceptor_t)
-                );
-                let inst: aeron_udp_channel_incoming_interceptor_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_udp_channel_incoming_interceptor_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_udp_channel_incoming_interceptor_t)
+        );
+        let value: aeron_udp_channel_incoming_interceptor_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -79362,32 +77288,23 @@ impl AeronUdpChannelInterceptorBindings<CResource<aeron_udp_channel_interceptor_
         incoming_image_notification_func: aeron_udp_channel_interceptor_image_notification_func_t,
         meta_info: aeron_udp_channel_interceptor_bindings_stct_interceptor_meta_info_fields,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_udp_channel_interceptor_bindings_t>::new(
-            move |ctx_field| {
-                let inst = aeron_udp_channel_interceptor_bindings_t {
-                    outgoing_init_func: outgoing_init_func.into(),
-                    incoming_init_func: incoming_init_func.into(),
-                    outgoing_send_func: outgoing_send_func.into(),
-                    incoming_func: incoming_func.into(),
-                    outgoing_close_func: outgoing_close_func.into(),
-                    incoming_close_func: incoming_close_func.into(),
-                    outgoing_transport_notification_func: outgoing_transport_notification_func.into(),
-                    incoming_transport_notification_func: incoming_transport_notification_func.into(),
-                    outgoing_publication_notification_func: outgoing_publication_notification_func.into(),
-                    incoming_publication_notification_func: incoming_publication_notification_func.into(),
-                    outgoing_image_notification_func: outgoing_image_notification_func.into(),
-                    incoming_image_notification_func: incoming_image_notification_func.into(),
-                    meta_info: meta_info.into(),
-                };
-                let inner_ptr: *mut aeron_udp_channel_interceptor_bindings_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_udp_channel_interceptor_bindings_t {
+            outgoing_init_func: outgoing_init_func.into(),
+            incoming_init_func: incoming_init_func.into(),
+            outgoing_send_func: outgoing_send_func.into(),
+            incoming_func: incoming_func.into(),
+            outgoing_close_func: outgoing_close_func.into(),
+            incoming_close_func: incoming_close_func.into(),
+            outgoing_transport_notification_func: outgoing_transport_notification_func.into(),
+            incoming_transport_notification_func: incoming_transport_notification_func.into(),
+            outgoing_publication_notification_func: outgoing_publication_notification_func.into(),
+            incoming_publication_notification_func: incoming_publication_notification_func.into(),
+            outgoing_image_notification_func: outgoing_image_notification_func.into(),
+            incoming_image_notification_func: incoming_image_notification_func.into(),
+            meta_info: meta_info.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -79397,24 +77314,14 @@ impl AeronUdpChannelInterceptorBindings<CResource<aeron_udp_channel_interceptor_
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_udp_channel_interceptor_bindings_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_udp_channel_interceptor_bindings_t)
-                );
-                let inst: aeron_udp_channel_interceptor_bindings_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_udp_channel_interceptor_bindings_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_udp_channel_interceptor_bindings_t)
+        );
+        let value: aeron_udp_channel_interceptor_bindings_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -79737,26 +77644,17 @@ impl AeronUdpChannelOutgoingInterceptor<CResource<aeron_udp_channel_outgoing_int
         next_interceptor: &AeronUdpChannelOutgoingInterceptor,
     ) -> Result<Self, AeronCError> {
         let next_interceptor_copy = next_interceptor;
-        let r_constructor = ManagedCResource::<aeron_udp_channel_outgoing_interceptor_t>::new(
-            move |ctx_field| {
-                let inst = aeron_udp_channel_outgoing_interceptor_t {
-                    interceptor_state: interceptor_state.into(),
-                    outgoing_send_func: outgoing_send_func.into(),
-                    close_func: close_func.into(),
-                    outgoing_transport_notification_func: outgoing_transport_notification_func.into(),
-                    outgoing_publication_notification_func: outgoing_publication_notification_func.into(),
-                    outgoing_image_notification_func: outgoing_image_notification_func.into(),
-                    next_interceptor: next_interceptor.into(),
-                };
-                let inner_ptr: *mut aeron_udp_channel_outgoing_interceptor_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_udp_channel_outgoing_interceptor_t {
+            interceptor_state: interceptor_state.into(),
+            outgoing_send_func: outgoing_send_func.into(),
+            close_func: close_func.into(),
+            outgoing_transport_notification_func: outgoing_transport_notification_func.into(),
+            outgoing_publication_notification_func: outgoing_publication_notification_func.into(),
+            outgoing_image_notification_func: outgoing_image_notification_func.into(),
+            next_interceptor: next_interceptor.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -79766,24 +77664,14 @@ impl AeronUdpChannelOutgoingInterceptor<CResource<aeron_udp_channel_outgoing_int
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_udp_channel_outgoing_interceptor_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_udp_channel_outgoing_interceptor_t)
-                );
-                let inst: aeron_udp_channel_outgoing_interceptor_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_udp_channel_outgoing_interceptor_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_udp_channel_outgoing_interceptor_t)
+        );
+        let value: aeron_udp_channel_outgoing_interceptor_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -80047,27 +77935,18 @@ impl AeronUdpChannelParams<CResource<aeron_udp_channel_params_t>> {
         ttl: &std::ffi::CStr,
         additional_params: AeronUriParams<Inline<aeron_uri_params_t>>,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_udp_channel_params_t>::new(
-            move |ctx_field| {
-                let inst = aeron_udp_channel_params_t {
-                    endpoint: endpoint.as_ptr(),
-                    bind_interface: bind_interface.as_ptr(),
-                    control: control.as_ptr(),
-                    control_mode: control_mode.as_ptr(),
-                    channel_tag: channel_tag.as_ptr(),
-                    entity_tag: entity_tag.as_ptr(),
-                    ttl: ttl.as_ptr(),
-                    additional_params: additional_params.into(),
-                };
-                let inner_ptr: *mut aeron_udp_channel_params_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_udp_channel_params_t {
+            endpoint: endpoint.as_ptr(),
+            bind_interface: bind_interface.as_ptr(),
+            control: control.as_ptr(),
+            control_mode: control_mode.as_ptr(),
+            channel_tag: channel_tag.as_ptr(),
+            entity_tag: entity_tag.as_ptr(),
+            ttl: ttl.as_ptr(),
+            additional_params: additional_params.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -80077,24 +77956,14 @@ impl AeronUdpChannelParams<CResource<aeron_udp_channel_params_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_udp_channel_params_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_udp_channel_params_t)
-                );
-                let inst: aeron_udp_channel_params_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_udp_channel_params_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_udp_channel_params_t)
+        );
+        let value: aeron_udp_channel_params_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -80398,24 +78267,14 @@ impl AeronUdpChannel<CResource<aeron_udp_channel_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_udp_channel_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_udp_channel_t)
-                );
-                let inst: aeron_udp_channel_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_udp_channel_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_udp_channel_t)
+        );
+        let value: aeron_udp_channel_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -80786,28 +78645,19 @@ impl AeronUdpDestinationEntry<CResource<aeron_udp_destination_entry_t>> {
         padding_after: [u8; 64usize],
     ) -> Result<Self, AeronCError> {
         let uri_copy = uri;
-        let r_constructor = ManagedCResource::<aeron_udp_destination_entry_t>::new(
-            move |ctx_field| {
-                let inst = aeron_udp_destination_entry_t {
-                    padding_before: padding_before.into(),
-                    time_of_last_activity_ns: time_of_last_activity_ns.into(),
-                    destination_timeout_ns: destination_timeout_ns.into(),
-                    receiver_id: receiver_id.into(),
-                    registration_id: registration_id.into(),
-                    is_receiver_id_valid: is_receiver_id_valid.into(),
-                    uri: uri.into(),
-                    addr: addr.into(),
-                    padding_after: padding_after.into(),
-                };
-                let inner_ptr: *mut aeron_udp_destination_entry_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_udp_destination_entry_t {
+            padding_before: padding_before.into(),
+            time_of_last_activity_ns: time_of_last_activity_ns.into(),
+            destination_timeout_ns: destination_timeout_ns.into(),
+            receiver_id: receiver_id.into(),
+            registration_id: registration_id.into(),
+            is_receiver_id_valid: is_receiver_id_valid.into(),
+            uri: uri.into(),
+            addr: addr.into(),
+            padding_after: padding_after.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -80817,24 +78667,14 @@ impl AeronUdpDestinationEntry<CResource<aeron_udp_destination_entry_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_udp_destination_entry_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_udp_destination_entry_t)
-                );
-                let inst: aeron_udp_destination_entry_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_udp_destination_entry_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_udp_destination_entry_t)
+        );
+        let value: aeron_udp_destination_entry_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -81088,24 +78928,14 @@ impl AeronUdpDestinationTracker<CResource<aeron_udp_destination_tracker_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_udp_destination_tracker_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_udp_destination_tracker_t)
-                );
-                let inst: aeron_udp_destination_tracker_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_udp_destination_tracker_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_udp_destination_tracker_t)
+        );
+        let value: aeron_udp_destination_tracker_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -81560,45 +79390,26 @@ impl AeronUriParam<CResource<aeron_uri_param_t>> {
     #[doc = r" # Safety"]
     #[doc = r" Pointer fields must refer to valid storage for every use of this struct."]
     pub unsafe fn new(key: &std::ffi::CStr, value: &std::ffi::CStr) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_uri_param_t>::new(
-            move |ctx_field| {
-                let inst = aeron_uri_param_t {
-                    key: key.as_ptr(),
-                    value: value.as_ptr(),
-                };
-                let inner_ptr: *mut aeron_uri_param_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_uri_param_t {
+            key: key.as_ptr(),
+            value: value.as_ptr(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_uri_param_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_uri_param_t)
-                );
-                let inst: aeron_uri_param_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_uri_param_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_uri_param_t)
+        );
+        let value: aeron_uri_param_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -81814,21 +79625,12 @@ impl AeronUriParams<CResource<aeron_uri_params_t>> {
     #[doc = r" Pointer fields must refer to valid storage for every use of this struct."]
     pub unsafe fn new(length: usize, array: &AeronUriParam) -> Result<Self, AeronCError> {
         let array_copy = array;
-        let r_constructor = ManagedCResource::<aeron_uri_params_t>::new(
-            move |ctx_field| {
-                let inst = aeron_uri_params_t {
-                    length: length.into(),
-                    array: array.into(),
-                };
-                let inner_ptr: *mut aeron_uri_params_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_uri_params_t {
+            length: length.into(),
+            array: array.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -81838,24 +79640,14 @@ impl AeronUriParams<CResource<aeron_uri_params_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_uri_params_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_uri_params_t)
-                );
-                let inst: aeron_uri_params_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_uri_params_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_uri_params_t)
+        );
+        let value: aeron_uri_params_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -82223,7 +80015,7 @@ mod aeron_uri_params_t_allocation_tests {
 }
 unsafe impl NativeResource for aeron_uri_string_builder_t {
     type Policy = LocalResource;
-    type Pointer = ReloadPointer;
+    type Pointer = ReloadPointer<InlineResourceValue<Self>>;
 }
 #[derive(Clone)]
 pub struct AeronUriStringBuilder<S: ResourceStorage<aeron_uri_string_builder_t> = CResource<aeron_uri_string_builder_t>>
@@ -82280,24 +80072,14 @@ impl AeronUriStringBuilder<CResource<aeron_uri_string_builder_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_uri_string_builder_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_uri_string_builder_t)
-                );
-                let inst: aeron_uri_string_builder_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_uri_string_builder_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_uri_string_builder_t)
+        );
+        let value: aeron_uri_string_builder_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -82429,6 +80211,13 @@ impl<S: ResourceStorage<aeron_uri_string_builder_t>> AeronUriStringBuilder<S> {
             }
         }
     }
+    #[doc = r" Copy native text into `destination`, reusing its allocation."]
+    #[doc = r" The String grows if needed. Null or invalid UTF-8 text becomes empty."]
+    #[inline]
+    pub fn get_into(&self, key: &std::ffi::CStr, destination: &mut String) {
+        let result = unsafe { aeron_uri_string_builder_get(self.get_inner(), key.as_ptr()) };
+        unsafe { copy_native_text(result, destination) };
+    }
     #[doc = r" Copy the native text into an owned string. This allocates for nonempty text."]
     #[inline]
     #[must_use]
@@ -82473,22 +80262,33 @@ impl<S: ResourceStorage<aeron_uri_string_builder_t>> AeronUriStringBuilder<S> {
         Ok(result)
     }
     #[inline]
-    #[doc = "NOTE: allocation friendly method, the string capacity must be set as it will truncate string to capacity it will never grow the string. So if you pass String::new() it will write 0 chars"]
+    #[doc = "Writes into the String's existing capacity. Truncates at a UTF-8 boundary and never grows the allocation."]
     pub fn sprint_into(&self, dst_truncate_to_capacity: &mut String) -> Result<i32, AeronCError> {
         let capacity = dst_truncate_to_capacity.capacity();
         let vec = unsafe { dst_truncate_to_capacity.as_mut_vec() };
         vec.clear();
-        vec.resize(capacity, 0);
-        let result = self.sprint(&mut vec[..]);
-        let len = match result {
-            Ok(_) => {
-                let len = vec.iter().position(|&b| b == 0).unwrap_or(capacity);
-                std::str::from_utf8(&vec[..len]).map_or_else(|e| e.valid_up_to(), |s| s.len())
-            }
-            Err(_) => 0,
+        let buffer = vec.as_mut_ptr().cast::<std::os::raw::c_char>();
+        if capacity > 0 {
+            unsafe { buffer.write(0) };
+        }
+        let code = unsafe { aeron_uri_string_builder_sprint(self.get_inner(), buffer, capacity) };
+        #[cfg(feature = "log-c-bindings")]
+        log::info!(
+            "{}({:p}, {capacity}) -> {code}",
+            stringify!(aeron_uri_string_builder_sprint),
+            buffer
+        );
+        if code < 0 {
+            return Err(AeronCError::from_code(code));
+        }
+        let valid = if capacity == 0 {
+            0
+        } else {
+            let bytes = unsafe { std::ffi::CStr::from_ptr(buffer) }.to_bytes();
+            std::str::from_utf8(bytes).map_or_else(|e| e.valid_up_to(), str::len)
         };
-        vec.truncate(len);
-        result
+        unsafe { vec.set_len(valid) };
+        Ok(code)
     }
     #[inline]
     pub fn set_initial_position(
@@ -82616,12 +80416,12 @@ mod aeron_uri_string_builder_t_allocation_tests {
         });
     }
 }
-impl AeronUriStringBuilder {
+impl<S: ResourceStorage<aeron_uri_string_builder_t>> AeronUriStringBuilder<S> {
     #[doc = "Set the URI parameter named by `AERON_UDP_CHANNEL_RELIABLE_KEY`."]
     pub fn reliable(&self, value: bool) -> Result<&Self, AeronCError> {
         let key = std::ffi::CStr::from_bytes_until_nul(AERON_UDP_CHANNEL_RELIABLE_KEY)
             .map_err(|_| AeronCError::from_code(PARSE_CSTR_ERROR_CODE))?;
-        self.put_str(key, if value { "true" } else { "false" })?;
+        self.put(key, if value { c"true" } else { c"false" })?;
         Ok(self)
     }
     #[doc = "Set the URI parameter named by `AERON_UDP_CHANNEL_TTL_KEY`."]
@@ -82656,7 +80456,7 @@ impl AeronUriStringBuilder {
     pub fn control_mode(&self, value: ControlMode) -> Result<&Self, AeronCError> {
         let key = std::ffi::CStr::from_bytes_until_nul(AERON_UDP_CHANNEL_CONTROL_MODE_KEY)
             .map_err(|_| AeronCError::from_code(PARSE_CSTR_ERROR_CODE))?;
-        self.put_str(key, value.as_str())?;
+        self.put(key, value.as_c_str())?;
         Ok(self)
     }
     #[doc = "Set the URI parameter named by `AERON_URI_INITIAL_TERM_ID_KEY`."]
@@ -82716,21 +80516,21 @@ impl AeronUriStringBuilder {
     pub fn sparse_term(&self, value: bool) -> Result<&Self, AeronCError> {
         let key = std::ffi::CStr::from_bytes_until_nul(AERON_URI_SPARSE_TERM_KEY)
             .map_err(|_| AeronCError::from_code(PARSE_CSTR_ERROR_CODE))?;
-        self.put_str(key, if value { "true" } else { "false" })?;
+        self.put(key, if value { c"true" } else { c"false" })?;
         Ok(self)
     }
     #[doc = "Set the URI parameter named by `AERON_URI_EOS_KEY`."]
     pub fn eos(&self, value: bool) -> Result<&Self, AeronCError> {
         let key = std::ffi::CStr::from_bytes_until_nul(AERON_URI_EOS_KEY)
             .map_err(|_| AeronCError::from_code(PARSE_CSTR_ERROR_CODE))?;
-        self.put_str(key, if value { "true" } else { "false" })?;
+        self.put(key, if value { c"true" } else { c"false" })?;
         Ok(self)
     }
     #[doc = "Set the URI parameter named by `AERON_URI_TETHER_KEY`."]
     pub fn tether(&self, value: bool) -> Result<&Self, AeronCError> {
         let key = std::ffi::CStr::from_bytes_until_nul(AERON_URI_TETHER_KEY)
             .map_err(|_| AeronCError::from_code(PARSE_CSTR_ERROR_CODE))?;
-        self.put_str(key, if value { "true" } else { "false" })?;
+        self.put(key, if value { c"true" } else { c"false" })?;
         Ok(self)
     }
     #[doc = "Set the URI parameter named by `AERON_URI_TAGS_KEY`."]
@@ -82751,14 +80551,14 @@ impl AeronUriStringBuilder {
     pub fn group(&self, value: bool) -> Result<&Self, AeronCError> {
         let key = std::ffi::CStr::from_bytes_until_nul(AERON_URI_GROUP_KEY)
             .map_err(|_| AeronCError::from_code(PARSE_CSTR_ERROR_CODE))?;
-        self.put_str(key, if value { "true" } else { "false" })?;
+        self.put(key, if value { c"true" } else { c"false" })?;
         Ok(self)
     }
     #[doc = "Set the URI parameter named by `AERON_URI_REJOIN_KEY`."]
     pub fn rejoin(&self, value: bool) -> Result<&Self, AeronCError> {
         let key = std::ffi::CStr::from_bytes_until_nul(AERON_URI_REJOIN_KEY)
             .map_err(|_| AeronCError::from_code(PARSE_CSTR_ERROR_CODE))?;
-        self.put_str(key, if value { "true" } else { "false" })?;
+        self.put(key, if value { c"true" } else { c"false" })?;
         Ok(self)
     }
     #[doc = "Set the URI parameter named by `AERON_URI_FC_KEY`."]
@@ -82786,14 +80586,14 @@ impl AeronUriStringBuilder {
     pub fn spies_simulate_connection(&self, value: bool) -> Result<&Self, AeronCError> {
         let key = std::ffi::CStr::from_bytes_until_nul(AERON_URI_SPIES_SIMULATE_CONNECTION_KEY)
             .map_err(|_| AeronCError::from_code(PARSE_CSTR_ERROR_CODE))?;
-        self.put_str(key, if value { "true" } else { "false" })?;
+        self.put(key, if value { c"true" } else { c"false" })?;
         Ok(self)
     }
     #[doc = "Set the URI parameter named by `AERON_URI_ATS_KEY`."]
     pub fn ats(&self, value: bool) -> Result<&Self, AeronCError> {
         let key = std::ffi::CStr::from_bytes_until_nul(AERON_URI_ATS_KEY)
             .map_err(|_| AeronCError::from_code(PARSE_CSTR_ERROR_CODE))?;
-        self.put_str(key, if value { "true" } else { "false" })?;
+        self.put(key, if value { c"true" } else { c"false" })?;
         Ok(self)
     }
     #[doc = "Set the URI parameter named by `AERON_URI_SOCKET_SNDBUF_KEY`."]
@@ -82928,13 +80728,13 @@ impl AeronUriStringBuilder {
     pub fn media(&self, value: Media) -> Result<&Self, AeronCError> {
         let key = std::ffi::CStr::from_bytes_until_nul(AERON_URI_STRING_BUILDER_MEDIA_KEY)
             .map_err(|_| AeronCError::from_code(PARSE_CSTR_ERROR_CODE))?;
-        self.put_str(key, value.as_str())?;
+        self.put(key, value.as_c_str())?;
         Ok(self)
     }
 }
 unsafe impl NativeResource for aeron_uri_t {
     type Policy = LocalResource;
-    type Pointer = ReloadPointer;
+    type Pointer = ReloadPointer<InlineResourceValue<Self>>;
 }
 #[derive(Clone)]
 pub struct AeronUri<S: ResourceStorage<aeron_uri_t> = CResource<aeron_uri_t>> {
@@ -82987,22 +80787,13 @@ impl AeronUri<CResource<aeron_uri_t>> {
         type_: aeron_uri_type_t,
         params: aeron_uri_stct__bindgen_ty_1,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_uri_t>::new(
-            move |ctx_field| {
-                let inst = aeron_uri_t {
-                    mutable_uri: mutable_uri.into(),
-                    type_: type_.into(),
-                    params: params.into(),
-                };
-                let inner_ptr: *mut aeron_uri_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_uri_t {
+            mutable_uri: mutable_uri.into(),
+            type_: type_.into(),
+            params: params.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -83012,21 +80803,11 @@ impl AeronUri<CResource<aeron_uri_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_uri_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!("creating zeroed empty resource on heap {}", stringify!(aeron_uri_t));
-                let inst: aeron_uri_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_uri_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!("creating zeroed empty resource on heap {}", stringify!(aeron_uri_t));
+        let value: aeron_uri_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -83215,22 +80996,29 @@ impl<S: ResourceStorage<aeron_uri_t>> AeronUri<S> {
         Ok(result)
     }
     #[inline]
-    #[doc = "NOTE: allocation friendly method, the string capacity must be set as it will truncate string to capacity it will never grow the string. So if you pass String::new() it will write 0 chars"]
+    #[doc = "Writes into the String's existing capacity. Truncates at a UTF-8 boundary and never grows the allocation."]
     pub fn sprint_into(&self, dst_truncate_to_capacity: &mut String) -> Result<i32, AeronCError> {
         let capacity = dst_truncate_to_capacity.capacity();
         let vec = unsafe { dst_truncate_to_capacity.as_mut_vec() };
         vec.clear();
-        vec.resize(capacity, 0);
-        let result = self.sprint(&mut vec[..]);
-        let len = match result {
-            Ok(_) => {
-                let len = vec.iter().position(|&b| b == 0).unwrap_or(capacity);
-                std::str::from_utf8(&vec[..len]).map_or_else(|e| e.valid_up_to(), |s| s.len())
-            }
-            Err(_) => 0,
+        let buffer = vec.as_mut_ptr().cast::<std::os::raw::c_char>();
+        if capacity > 0 {
+            unsafe { buffer.write(0) };
+        }
+        let code = unsafe { aeron_uri_sprint(self.get_inner(), buffer, capacity) };
+        #[cfg(feature = "log-c-bindings")]
+        log::info!("{}({:p}, {capacity}) -> {code}", stringify!(aeron_uri_sprint), buffer);
+        if code < 0 {
+            return Err(AeronCError::from_code(code));
+        }
+        let valid = if capacity == 0 {
+            0
+        } else {
+            let bytes = unsafe { std::ffi::CStr::from_ptr(buffer) }.to_bytes();
+            std::str::from_utf8(bytes).map_or_else(|e| e.valid_up_to(), str::len)
         };
-        vec.truncate(len);
-        result
+        unsafe { vec.set_len(valid) };
+        Ok(code)
     }
     #[inline]
     pub fn aeron_diver_uri_publication_params(
@@ -83504,26 +81292,17 @@ impl AeronWildcardPortManager<CResource<aeron_wildcard_port_manager_t>> {
         is_sender: bool,
         is_os_wildcard: bool,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<aeron_wildcard_port_manager_t>::new(
-            move |ctx_field| {
-                let inst = aeron_wildcard_port_manager_t {
-                    port_manager: port_manager.into(),
-                    port_table: port_table.into(),
-                    low_port: low_port.into(),
-                    high_port: high_port.into(),
-                    next_port: next_port.into(),
-                    is_sender: is_sender.into(),
-                    is_os_wildcard: is_os_wildcard.into(),
-                };
-                let inner_ptr: *mut aeron_wildcard_port_manager_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = aeron_wildcard_port_manager_t {
+            port_manager: port_manager.into(),
+            port_table: port_table.into(),
+            low_port: low_port.into(),
+            high_port: high_port.into(),
+            next_port: next_port.into(),
+            is_sender: is_sender.into(),
+            is_os_wildcard: is_os_wildcard.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -83533,24 +81312,14 @@ impl AeronWildcardPortManager<CResource<aeron_wildcard_port_manager_t>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<aeron_wildcard_port_manager_t>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(aeron_wildcard_port_manager_t)
-                );
-                let inst: aeron_wildcard_port_manager_t = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut aeron_wildcard_port_manager_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(aeron_wildcard_port_manager_t)
+        );
+        let value: aeron_wildcard_port_manager_t = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -83899,21 +81668,11 @@ impl Ifaddrs<CResource<ifaddrs>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<ifaddrs>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!("creating zeroed empty resource on heap {}", stringify!(ifaddrs));
-                let inst: ifaddrs = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut ifaddrs = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!("creating zeroed empty resource on heap {}", stringify!(ifaddrs));
+        let value: ifaddrs = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -84166,21 +81925,11 @@ impl In6Addr<CResource<in6_addr>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<in6_addr>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!("creating zeroed empty resource on heap {}", stringify!(in6_addr));
-                let inst: in6_addr = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut in6_addr = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!("creating zeroed empty resource on heap {}", stringify!(in6_addr));
+        let value: in6_addr = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -84366,39 +82115,20 @@ impl<S: ResourceStorage<in_addr>> core::fmt::Debug for InAddr<S> {
 impl InAddr<CResource<in_addr>> {
     #[inline]
     pub fn new(s_addr: in_addr_t) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<in_addr>::new(
-            move |ctx_field| {
-                let inst = in_addr { s_addr: s_addr.into() };
-                let inner_ptr: *mut in_addr = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = in_addr { s_addr: s_addr.into() };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<in_addr>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!("creating zeroed empty resource on heap {}", stringify!(in_addr));
-                let inst: in_addr = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut in_addr = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!("creating zeroed empty resource on heap {}", stringify!(in_addr));
+        let value: in_addr = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -84615,21 +82345,12 @@ impl Iovec<CResource<iovec>> {
     #[doc = r" # Safety"]
     #[doc = r" Pointer fields must refer to valid storage for every use of this struct."]
     pub unsafe fn new(iov_base: *mut ::std::os::raw::c_void, iov_len: usize) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<iovec>::new(
-            move |ctx_field| {
-                let inst = iovec {
-                    iov_base: iov_base.into(),
-                    iov_len: iov_len.into(),
-                };
-                let inner_ptr: *mut iovec = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = iovec {
+            iov_base: iov_base.into(),
+            iov_len: iov_len.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -84639,21 +82360,11 @@ impl Iovec<CResource<iovec>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<iovec>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!("creating zeroed empty resource on heap {}", stringify!(iovec));
-                let inst: iovec = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut iovec = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!("creating zeroed empty resource on heap {}", stringify!(iovec));
+        let value: iovec = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -84835,21 +82546,12 @@ impl Mmsghdr<CResource<mmsghdr>> {
     #[doc = r" # Safety"]
     #[doc = r" Pointer fields must refer to valid storage for every use of this struct."]
     pub unsafe fn new(msg_hdr: Msghdr<Inline<msghdr>>, msg_len: ::std::os::raw::c_uint) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<mmsghdr>::new(
-            move |ctx_field| {
-                let inst = mmsghdr {
-                    msg_hdr: msg_hdr.into(),
-                    msg_len: msg_len.into(),
-                };
-                let inner_ptr: *mut mmsghdr = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = mmsghdr {
+            msg_hdr: msg_hdr.into(),
+            msg_len: msg_len.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -84859,21 +82561,11 @@ impl Mmsghdr<CResource<mmsghdr>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<mmsghdr>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!("creating zeroed empty resource on heap {}", stringify!(mmsghdr));
-                let inst: mmsghdr = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut mmsghdr = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!("creating zeroed empty resource on heap {}", stringify!(mmsghdr));
+        let value: mmsghdr = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -85068,26 +82760,17 @@ impl Msghdr<CResource<msghdr>> {
         msg_flags: ::std::os::raw::c_int,
     ) -> Result<Self, AeronCError> {
         let msg_iov_copy = msg_iov;
-        let r_constructor = ManagedCResource::<msghdr>::new(
-            move |ctx_field| {
-                let inst = msghdr {
-                    msg_name: msg_name.into(),
-                    msg_namelen: msg_namelen.into(),
-                    msg_iov: msg_iov.into(),
-                    msg_iovlen: msg_iovlen.into(),
-                    msg_control: msg_control.into(),
-                    msg_controllen: msg_controllen.into(),
-                    msg_flags: msg_flags.into(),
-                };
-                let inner_ptr: *mut msghdr = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = msghdr {
+            msg_name: msg_name.into(),
+            msg_namelen: msg_namelen.into(),
+            msg_iov: msg_iov.into(),
+            msg_iovlen: msg_iovlen.into(),
+            msg_control: msg_control.into(),
+            msg_controllen: msg_controllen.into(),
+            msg_flags: msg_flags.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
@@ -85097,21 +82780,11 @@ impl Msghdr<CResource<msghdr>> {
     #[doc = r" For handles with native methods, initialise the native state"]
     #[doc = r" before calling those methods. Zeroed storage is not a connection."]
     pub unsafe fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<msghdr>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!("creating zeroed empty resource on heap {}", stringify!(msghdr));
-                let inst: msghdr = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut msghdr = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!("creating zeroed empty resource on heap {}", stringify!(msghdr));
+        let value: msghdr = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -85335,43 +83008,24 @@ impl Pollfd<CResource<pollfd>> {
         events: ::std::os::raw::c_short,
         revents: ::std::os::raw::c_short,
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<pollfd>::new(
-            move |ctx_field| {
-                let inst = pollfd {
-                    fd: fd.into(),
-                    events: events.into(),
-                    revents: revents.into(),
-                };
-                let inner_ptr: *mut pollfd = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = pollfd {
+            fd: fd.into(),
+            events: events.into(),
+            revents: revents.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<pollfd>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!("creating zeroed empty resource on heap {}", stringify!(pollfd));
-                let inst: pollfd = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut pollfd = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!("creating zeroed empty resource on heap {}", stringify!(pollfd));
+        let value: pollfd = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -85589,43 +83243,24 @@ impl Sockaddr<CResource<sockaddr>> {
         sa_family: sa_family_t,
         sa_data: [::std::os::raw::c_char; 14usize],
     ) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<sockaddr>::new(
-            move |ctx_field| {
-                let inst = sockaddr {
-                    sa_len: sa_len.into(),
-                    sa_family: sa_family.into(),
-                    sa_data: sa_data.into(),
-                };
-                let inner_ptr: *mut sockaddr = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = sockaddr {
+            sa_len: sa_len.into(),
+            sa_family: sa_family.into(),
+            sa_data: sa_data.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<sockaddr>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!("creating zeroed empty resource on heap {}", stringify!(sockaddr));
-                let inst: sockaddr = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut sockaddr = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!("creating zeroed empty resource on heap {}", stringify!(sockaddr));
+        let value: sockaddr = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -85815,24 +83450,14 @@ impl SockaddrStorage<CResource<sockaddr_storage>> {
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<sockaddr_storage>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!(
-                    "creating zeroed empty resource on heap {}",
-                    stringify!(sockaddr_storage)
-                );
-                let inst: sockaddr_storage = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut sockaddr_storage = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!(
+            "creating zeroed empty resource on heap {}",
+            stringify!(sockaddr_storage)
+        );
+        let value: sockaddr_storage = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -86091,42 +83716,23 @@ impl<S: ResourceStorage<timespec>> core::fmt::Debug for Timespec<S> {
 impl Timespec<CResource<timespec>> {
     #[inline]
     pub fn new(tv_sec: __darwin_time_t, tv_nsec: ::std::os::raw::c_long) -> Result<Self, AeronCError> {
-        let r_constructor = ManagedCResource::<timespec>::new(
-            move |ctx_field| {
-                let inst = timespec {
-                    tv_sec: tv_sec.into(),
-                    tv_nsec: tv_nsec.into(),
-                };
-                let inner_ptr: *mut timespec = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )?;
+        let value = timespec {
+            tv_sec: tv_sec.into(),
+            tv_nsec: tv_nsec.into(),
+        };
         let result = Self {
-            inner: CResource::new(ResourceRef::new(r_constructor)).into(),
+            inner: CResource::owned_value(value).into(),
         };
         Ok(result)
     }
     #[inline]
     #[doc = r" Creates zeroed native storage on the heap."]
     pub fn new_zeroed_on_heap() -> Self {
-        let resource = ManagedCResource::<timespec>::new(
-            move |ctx_field| {
-                #[cfg(feature = "extra-logging")]
-                log::info!("creating zeroed empty resource on heap {}", stringify!(timespec));
-                let inst: timespec = unsafe { std::mem::zeroed() };
-                let inner_ptr: *mut timespec = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
-            },
-            None,
-            true,
-        )
-        .unwrap();
+        #[cfg(feature = "extra-logging")]
+        log::info!("creating zeroed empty resource on heap {}", stringify!(timespec));
+        let value: timespec = unsafe { std::mem::zeroed() };
         Self {
-            inner: CResource::new(ResourceRef::new(resource)).into(),
+            inner: CResource::owned_value(value).into(),
         }
     }
     #[inline]
@@ -89077,7 +86683,7 @@ impl<T: AeronFprintfHandlerCallback, P: CallbackPolicy> AeronFprintfHandlerCallb
 #[derive(Clone)]
 pub struct AeronFprintfHandlerSlot {
     callback: CallbackSlot<
-        std::sync::Mutex<Box<dyn FnMut(&str, u64, &str, *mut ::std::os::raw::c_char) -> ::std::os::raw::c_int + Send>>,
+        std::sync::Mutex<dyn FnMut(&str, u64, &str, *mut ::std::os::raw::c_char) -> ::std::os::raw::c_int + Send>,
     >,
     on_empty: fn() -> ::std::os::raw::c_int,
 }
@@ -89094,8 +86700,7 @@ impl AeronFprintfHandlerSlot {
     where
         F: FnMut(&str, u64, &str, *mut ::std::os::raw::c_char) -> ::std::os::raw::c_int + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -89341,7 +86946,7 @@ impl<T: AeronErrorHandlerCallback, P: CallbackPolicy> AeronErrorHandlerCallback 
 #[doc = r" `lock()` instead. This avoids the slot's locks and per-call `Arc` clone."]
 #[derive(Clone)]
 pub struct AeronErrorHandlerSlot {
-    callback: CallbackSlot<std::sync::Mutex<Box<dyn FnMut(::std::os::raw::c_int, &str) -> () + Send>>>,
+    callback: CallbackSlot<std::sync::Mutex<dyn FnMut(::std::os::raw::c_int, &str) -> () + Send>>,
     on_empty: fn() -> (),
 }
 impl AeronErrorHandlerSlot {
@@ -89357,8 +86962,7 @@ impl AeronErrorHandlerSlot {
     where
         F: FnMut(::std::os::raw::c_int, &str) -> () + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -89586,7 +87190,7 @@ impl<T: AeronPublicationErrorFrameHandlerCallback, P: CallbackPolicy> AeronPubli
 pub struct AeronPublicationErrorFrameHandlerSlot {
     callback: CallbackSlot<
         std::sync::Mutex<
-            Box<dyn FnMut(&AeronPublicationErrorValues<Borrowed<aeron_publication_error_values_t>>) -> () + Send>,
+            dyn FnMut(&AeronPublicationErrorValues<Borrowed<aeron_publication_error_values_t>>) -> () + Send,
         >,
     >,
     on_empty: fn() -> (),
@@ -89604,8 +87208,7 @@ impl AeronPublicationErrorFrameHandlerSlot {
     where
         F: FnMut(&AeronPublicationErrorValues<Borrowed<aeron_publication_error_values_t>>) -> () + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -89810,7 +87413,7 @@ impl<T: AeronNotificationCallback, P: CallbackPolicy> AeronNotificationCallback 
 #[doc = r" `lock()` instead. This avoids the slot's locks and per-call `Arc` clone."]
 #[derive(Clone)]
 pub struct AeronNotificationSlot {
-    callback: CallbackSlot<std::sync::Mutex<Box<dyn FnMut() -> () + Send>>>,
+    callback: CallbackSlot<std::sync::Mutex<dyn FnMut() -> () + Send>>,
     on_empty: fn() -> (),
 }
 impl AeronNotificationSlot {
@@ -89826,8 +87429,7 @@ impl AeronNotificationSlot {
     where
         F: FnMut() -> () + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -90030,7 +87632,7 @@ impl<T: AeronNewPublicationCallback, P: CallbackPolicy> AeronNewPublicationCallb
 #[doc = r" `lock()` instead. This avoids the slot's locks and per-call `Arc` clone."]
 #[derive(Clone)]
 pub struct AeronNewPublicationSlot {
-    callback: CallbackSlot<std::sync::Mutex<Box<dyn FnMut(&str, i32, i32, i64) -> () + Send>>>,
+    callback: CallbackSlot<std::sync::Mutex<dyn FnMut(&str, i32, i32, i64) -> () + Send>>,
     on_empty: fn() -> (),
 }
 impl AeronNewPublicationSlot {
@@ -90046,8 +87648,7 @@ impl AeronNewPublicationSlot {
     where
         F: FnMut(&str, i32, i32, i64) -> () + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -90324,7 +87925,7 @@ impl<T: AeronNewSubscriptionCallback, P: CallbackPolicy> AeronNewSubscriptionCal
 #[doc = r" `lock()` instead. This avoids the slot's locks and per-call `Arc` clone."]
 #[derive(Clone)]
 pub struct AeronNewSubscriptionSlot {
-    callback: CallbackSlot<std::sync::Mutex<Box<dyn FnMut(&str, i32, i64) -> () + Send>>>,
+    callback: CallbackSlot<std::sync::Mutex<dyn FnMut(&str, i32, i64) -> () + Send>>,
     on_empty: fn() -> (),
 }
 impl AeronNewSubscriptionSlot {
@@ -90340,8 +87941,7 @@ impl AeronNewSubscriptionSlot {
     where
         F: FnMut(&str, i32, i64) -> () + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -90611,13 +88211,8 @@ impl<T: AeronAvailableImageCallback, P: CallbackPolicy> AeronAvailableImageCallb
 pub struct AeronAvailableImageSlot {
     callback: CallbackSlot<
         std::sync::Mutex<
-            Box<
-                dyn FnMut(
-                        &AeronSubscription<Borrowed<aeron_subscription_t>>,
-                        &AeronImage<Borrowed<aeron_image_t>>,
-                    ) -> ()
-                    + Send,
-            >,
+            dyn FnMut(&AeronSubscription<Borrowed<aeron_subscription_t>>, &AeronImage<Borrowed<aeron_image_t>>) -> ()
+                + Send,
         >,
     >,
     on_empty: fn() -> (),
@@ -90637,8 +88232,7 @@ impl AeronAvailableImageSlot {
             + Send
             + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -90883,13 +88477,8 @@ impl<T: AeronUnavailableImageCallback, P: CallbackPolicy> AeronUnavailableImageC
 pub struct AeronUnavailableImageSlot {
     callback: CallbackSlot<
         std::sync::Mutex<
-            Box<
-                dyn FnMut(
-                        &AeronSubscription<Borrowed<aeron_subscription_t>>,
-                        &AeronImage<Borrowed<aeron_image_t>>,
-                    ) -> ()
-                    + Send,
-            >,
+            dyn FnMut(&AeronSubscription<Borrowed<aeron_subscription_t>>, &AeronImage<Borrowed<aeron_image_t>>) -> ()
+                + Send,
         >,
     >,
     on_empty: fn() -> (),
@@ -90909,8 +88498,7 @@ impl AeronUnavailableImageSlot {
             + Send
             + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -91165,9 +88753,7 @@ impl<T: AeronAvailableCounterCallback, P: CallbackPolicy> AeronAvailableCounterC
 #[derive(Clone)]
 pub struct AeronAvailableCounterSlot {
     callback: CallbackSlot<
-        std::sync::Mutex<
-            Box<dyn FnMut(&AeronCountersReader<Borrowed<aeron_counters_reader_t>>, i64, i32) -> () + Send>,
-        >,
+        std::sync::Mutex<dyn FnMut(&AeronCountersReader<Borrowed<aeron_counters_reader_t>>, i64, i32) -> () + Send>,
     >,
     on_empty: fn() -> (),
 }
@@ -91184,8 +88770,7 @@ impl AeronAvailableCounterSlot {
     where
         F: FnMut(&AeronCountersReader<Borrowed<aeron_counters_reader_t>>, i64, i32) -> () + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -91451,9 +89036,7 @@ impl<T: AeronUnavailableCounterCallback, P: CallbackPolicy> AeronUnavailableCoun
 #[derive(Clone)]
 pub struct AeronUnavailableCounterSlot {
     callback: CallbackSlot<
-        std::sync::Mutex<
-            Box<dyn FnMut(&AeronCountersReader<Borrowed<aeron_counters_reader_t>>, i64, i32) -> () + Send>,
-        >,
+        std::sync::Mutex<dyn FnMut(&AeronCountersReader<Borrowed<aeron_counters_reader_t>>, i64, i32) -> () + Send>,
     >,
     on_empty: fn() -> (),
 }
@@ -91470,8 +89053,7 @@ impl AeronUnavailableCounterSlot {
     where
         F: FnMut(&AeronCountersReader<Borrowed<aeron_counters_reader_t>>, i64, i32) -> () + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -91702,7 +89284,7 @@ impl<T: AeronCloseClientCallback, P: CallbackPolicy> AeronCloseClientCallback fo
 #[doc = r" `lock()` instead. This avoids the slot's locks and per-call `Arc` clone."]
 #[derive(Clone)]
 pub struct AeronCloseClientSlot {
-    callback: CallbackSlot<std::sync::Mutex<Box<dyn FnMut() -> () + Send>>>,
+    callback: CallbackSlot<std::sync::Mutex<dyn FnMut() -> () + Send>>,
     on_empty: fn() -> (),
 }
 impl AeronCloseClientSlot {
@@ -91718,8 +89300,7 @@ impl AeronCloseClientSlot {
     where
         F: FnMut() -> () + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -91888,7 +89469,7 @@ impl<T: AeronAgentStartFuncCallback, P: CallbackPolicy> AeronAgentStartFuncCallb
 #[doc = r" `lock()` instead. This avoids the slot's locks and per-call `Arc` clone."]
 #[derive(Clone)]
 pub struct AeronAgentStartFuncSlot {
-    callback: CallbackSlot<std::sync::Mutex<Box<dyn FnMut(&str) -> () + Send>>>,
+    callback: CallbackSlot<std::sync::Mutex<dyn FnMut(&str) -> () + Send>>,
     on_empty: fn() -> (),
 }
 impl AeronAgentStartFuncSlot {
@@ -91904,8 +89485,7 @@ impl AeronAgentStartFuncSlot {
     where
         F: FnMut(&str) -> () + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -92136,7 +89716,7 @@ impl<T: AeronCountersReaderForeachCounterFuncCallback, P: CallbackPolicy> AeronC
 #[doc = r" `lock()` instead. This avoids the slot's locks and per-call `Arc` clone."]
 #[derive(Clone)]
 pub struct AeronCountersReaderForeachCounterFuncSlot {
-    callback: CallbackSlot<std::sync::Mutex<Box<dyn FnMut(i64, i32, i32, &[u8], &str) -> () + Send>>>,
+    callback: CallbackSlot<std::sync::Mutex<dyn FnMut(i64, i32, i32, &[u8], &str) -> () + Send>>,
     on_empty: fn() -> (),
 }
 impl AeronCountersReaderForeachCounterFuncSlot {
@@ -92152,8 +89732,7 @@ impl AeronCountersReaderForeachCounterFuncSlot {
     where
         F: FnMut(i64, i32, i32, &[u8], &str) -> () + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -92482,7 +90061,7 @@ impl<T: AeronReservedValueSupplierCallback, P: CallbackPolicy> AeronReservedValu
 #[doc = r" `lock()` instead. This avoids the slot's locks and per-call `Arc` clone."]
 #[derive(Clone)]
 pub struct AeronReservedValueSupplierSlot {
-    callback: CallbackSlot<std::sync::Mutex<Box<dyn FnMut(&mut [u8]) -> i64 + Send>>>,
+    callback: CallbackSlot<std::sync::Mutex<dyn FnMut(&mut [u8]) -> i64 + Send>>,
     on_empty: fn() -> i64,
 }
 impl AeronReservedValueSupplierSlot {
@@ -92498,8 +90077,7 @@ impl AeronReservedValueSupplierSlot {
     where
         F: FnMut(&mut [u8]) -> i64 + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -92729,8 +90307,7 @@ impl<F: FnMut(&[u8], &AeronHeader<Borrowed<aeron_header_t>>) -> ()> AeronFragmen
 #[doc = r" `lock()` instead. This avoids the slot's locks and per-call `Arc` clone."]
 #[derive(Clone)]
 pub struct AeronFragmentHandlerSlot {
-    callback:
-        CallbackSlot<std::sync::Mutex<Box<dyn FnMut(&[u8], &AeronHeader<Borrowed<aeron_header_t>>) -> () + Send>>>,
+    callback: CallbackSlot<std::sync::Mutex<dyn FnMut(&[u8], &AeronHeader<Borrowed<aeron_header_t>>) -> () + Send>>,
     on_empty: fn() -> (),
 }
 impl AeronFragmentHandlerSlot {
@@ -92746,8 +90323,7 @@ impl AeronFragmentHandlerSlot {
     where
         F: FnMut(&[u8], &AeronHeader<Borrowed<aeron_header_t>>) -> () + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -93236,10 +90812,8 @@ impl<F: FnMut(&[u8], &AeronHeader<Borrowed<aeron_header_t>>) -> aeron_controlled
 pub struct AeronControlledFragmentHandlerSlot {
     callback: CallbackSlot<
         std::sync::Mutex<
-            Box<
-                dyn FnMut(&[u8], &AeronHeader<Borrowed<aeron_header_t>>) -> aeron_controlled_fragment_handler_action_t
-                    + Send,
-            >,
+            dyn FnMut(&[u8], &AeronHeader<Borrowed<aeron_header_t>>) -> aeron_controlled_fragment_handler_action_t
+                + Send,
         >,
     >,
     on_empty: fn() -> aeron_controlled_fragment_handler_action_t,
@@ -93259,8 +90833,7 @@ impl AeronControlledFragmentHandlerSlot {
             + Send
             + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -93751,7 +91324,7 @@ impl<F: FnMut(&[u8], i32, i32) -> ()> AeronBlockHandlerCallback for F {
 #[doc = r" `lock()` instead. This avoids the slot's locks and per-call `Arc` clone."]
 #[derive(Clone)]
 pub struct AeronBlockHandlerSlot {
-    callback: CallbackSlot<std::sync::Mutex<Box<dyn FnMut(&[u8], i32, i32) -> () + Send>>>,
+    callback: CallbackSlot<std::sync::Mutex<dyn FnMut(&[u8], i32, i32) -> () + Send>>,
     on_empty: fn() -> (),
 }
 impl AeronBlockHandlerSlot {
@@ -93767,8 +91340,7 @@ impl AeronBlockHandlerSlot {
     where
         F: FnMut(&[u8], i32, i32) -> () + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -94277,7 +91849,7 @@ impl<T: AeronErrorLogReaderFuncCallback, P: CallbackPolicy> AeronErrorLogReaderF
 #[doc = r" `lock()` instead. This avoids the slot's locks and per-call `Arc` clone."]
 #[derive(Clone)]
 pub struct AeronErrorLogReaderFuncSlot {
-    callback: CallbackSlot<std::sync::Mutex<Box<dyn FnMut(i32, i64, i64, &str) -> () + Send>>>,
+    callback: CallbackSlot<std::sync::Mutex<dyn FnMut(i32, i64, i64, &str) -> () + Send>>,
     on_empty: fn() -> (),
 }
 impl AeronErrorLogReaderFuncSlot {
@@ -94293,8 +91865,7 @@ impl AeronErrorLogReaderFuncSlot {
     where
         F: FnMut(i32, i64, i64, &str) -> () + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -94662,7 +92233,7 @@ impl<T: AeronLossReporterReadEntryFuncCallback, P: CallbackPolicy> AeronLossRepo
 #[doc = r" `lock()` instead. This avoids the slot's locks and per-call `Arc` clone."]
 #[derive(Clone)]
 pub struct AeronLossReporterReadEntryFuncSlot {
-    callback: CallbackSlot<std::sync::Mutex<Box<dyn FnMut(i64, i64, i64, i64, i32, i32, &str, &str) -> () + Send>>>,
+    callback: CallbackSlot<std::sync::Mutex<dyn FnMut(i64, i64, i64, i64, i32, i32, &str, &str) -> () + Send>>,
     on_empty: fn() -> (),
 }
 impl AeronLossReporterReadEntryFuncSlot {
@@ -94678,8 +92249,7 @@ impl AeronLossReporterReadEntryFuncSlot {
     where
         F: FnMut(i64, i64, i64, i64, i32, i32, &str, &str) -> () + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -95059,7 +92629,7 @@ impl<T: AeronIdleStrategyFuncCallback, P: CallbackPolicy> AeronIdleStrategyFuncC
 #[doc = r" `lock()` instead. This avoids the slot's locks and per-call `Arc` clone."]
 #[derive(Clone)]
 pub struct AeronIdleStrategyFuncSlot {
-    callback: CallbackSlot<std::sync::Mutex<Box<dyn FnMut(::std::os::raw::c_int) -> () + Send>>>,
+    callback: CallbackSlot<std::sync::Mutex<dyn FnMut(::std::os::raw::c_int) -> () + Send>>,
     on_empty: fn() -> (),
 }
 impl AeronIdleStrategyFuncSlot {
@@ -95075,8 +92645,7 @@ impl AeronIdleStrategyFuncSlot {
     where
         F: FnMut(::std::os::raw::c_int) -> () + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -95257,7 +92826,7 @@ impl<T: AeronUriParseCallbackCallback, P: CallbackPolicy> AeronUriParseCallbackC
 #[doc = r" `lock()` instead. This avoids the slot's locks and per-call `Arc` clone."]
 #[derive(Clone)]
 pub struct AeronUriParseCallbackSlot {
-    callback: CallbackSlot<std::sync::Mutex<Box<dyn FnMut(&str, &str) -> ::std::os::raw::c_int + Send>>>,
+    callback: CallbackSlot<std::sync::Mutex<dyn FnMut(&str, &str) -> ::std::os::raw::c_int + Send>>,
     on_empty: fn() -> ::std::os::raw::c_int,
 }
 impl AeronUriParseCallbackSlot {
@@ -95273,8 +92842,7 @@ impl AeronUriParseCallbackSlot {
     where
         F: FnMut(&str, &str) -> ::std::os::raw::c_int + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -95491,7 +93059,7 @@ impl<T: AeronDriverTerminationValidatorFuncCallback, P: CallbackPolicy> AeronDri
 #[doc = r" `lock()` instead. This avoids the slot's locks and per-call `Arc` clone."]
 #[derive(Clone)]
 pub struct AeronDriverTerminationValidatorFuncSlot {
-    callback: CallbackSlot<std::sync::Mutex<Box<dyn FnMut(&mut [u8]) -> bool + Send>>>,
+    callback: CallbackSlot<std::sync::Mutex<dyn FnMut(&mut [u8]) -> bool + Send>>,
     on_empty: fn() -> bool,
 }
 impl AeronDriverTerminationValidatorFuncSlot {
@@ -95507,8 +93075,7 @@ impl AeronDriverTerminationValidatorFuncSlot {
     where
         F: FnMut(&mut [u8]) -> bool + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -95722,7 +93289,7 @@ impl<T: AeronDriverTerminationHookFuncCallback, P: CallbackPolicy> AeronDriverTe
 #[doc = r" `lock()` instead. This avoids the slot's locks and per-call `Arc` clone."]
 #[derive(Clone)]
 pub struct AeronDriverTerminationHookFuncSlot {
-    callback: CallbackSlot<std::sync::Mutex<Box<dyn FnMut() -> () + Send>>>,
+    callback: CallbackSlot<std::sync::Mutex<dyn FnMut() -> () + Send>>,
     on_empty: fn() -> (),
 }
 impl AeronDriverTerminationHookFuncSlot {
@@ -95738,8 +93305,7 @@ impl AeronDriverTerminationHookFuncSlot {
     where
         F: FnMut() -> () + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -95908,7 +93474,7 @@ impl<T: AeronQueueDrainFuncCallback, P: CallbackPolicy> AeronQueueDrainFuncCallb
 #[doc = r" `lock()` instead. This avoids the slot's locks and per-call `Arc` clone."]
 #[derive(Clone)]
 pub struct AeronQueueDrainFuncSlot {
-    callback: CallbackSlot<std::sync::Mutex<Box<dyn FnMut(*mut ::std::os::raw::c_void) -> () + Send>>>,
+    callback: CallbackSlot<std::sync::Mutex<dyn FnMut(*mut ::std::os::raw::c_void) -> () + Send>>,
     on_empty: fn() -> (),
 }
 impl AeronQueueDrainFuncSlot {
@@ -95924,8 +93490,7 @@ impl AeronQueueDrainFuncSlot {
     where
         F: FnMut(*mut ::std::os::raw::c_void) -> () + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -96107,7 +93672,7 @@ impl<T: AeronRbHandlerCallback, P: CallbackPolicy> AeronRbHandlerCallback for Ha
 #[doc = r" `lock()` instead. This avoids the slot's locks and per-call `Arc` clone."]
 #[derive(Clone)]
 pub struct AeronRbHandlerSlot {
-    callback: CallbackSlot<std::sync::Mutex<Box<dyn FnMut(i32, *const ::std::os::raw::c_void, usize) -> () + Send>>>,
+    callback: CallbackSlot<std::sync::Mutex<dyn FnMut(i32, *const ::std::os::raw::c_void, usize) -> () + Send>>,
     on_empty: fn() -> (),
 }
 impl AeronRbHandlerSlot {
@@ -96123,8 +93688,7 @@ impl AeronRbHandlerSlot {
     where
         F: FnMut(i32, *const ::std::os::raw::c_void, usize) -> () + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -96341,7 +93905,7 @@ impl<T: AeronRbControlledHandlerCallback, P: CallbackPolicy> AeronRbControlledHa
 #[derive(Clone)]
 pub struct AeronRbControlledHandlerSlot {
     callback: CallbackSlot<
-        std::sync::Mutex<Box<dyn FnMut(i32, *const ::std::os::raw::c_void, usize) -> aeron_rb_read_action_t + Send>>,
+        std::sync::Mutex<dyn FnMut(i32, *const ::std::os::raw::c_void, usize) -> aeron_rb_read_action_t + Send>,
     >,
     on_empty: fn() -> aeron_rb_read_action_t,
 }
@@ -96358,8 +93922,7 @@ impl AeronRbControlledHandlerSlot {
     where
         F: FnMut(i32, *const ::std::os::raw::c_void, usize) -> aeron_rb_read_action_t + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -96592,7 +94155,7 @@ impl<T: AeronFlowControlStrategyIdleFuncCallback, P: CallbackPolicy> AeronFlowCo
 #[doc = r" `lock()` instead. This avoids the slot's locks and per-call `Arc` clone."]
 #[derive(Clone)]
 pub struct AeronFlowControlStrategyIdleFuncSlot {
-    callback: CallbackSlot<std::sync::Mutex<Box<dyn FnMut(i64, i64, i64, bool) -> i64 + Send>>>,
+    callback: CallbackSlot<std::sync::Mutex<dyn FnMut(i64, i64, i64, bool) -> i64 + Send>>,
     on_empty: fn() -> i64,
 }
 impl AeronFlowControlStrategyIdleFuncSlot {
@@ -96608,8 +94171,7 @@ impl AeronFlowControlStrategyIdleFuncSlot {
     where
         F: FnMut(i64, i64, i64, bool) -> i64 + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -96890,7 +94452,7 @@ impl<T: AeronFlowControlStrategySmFuncCallback, P: CallbackPolicy> AeronFlowCont
 pub struct AeronFlowControlStrategySmFuncSlot {
     callback: CallbackSlot<
         std::sync::Mutex<
-            Box<dyn FnMut(&[u8], &SockaddrStorage<Borrowed<sockaddr_storage>>, i64, i32, usize, i64) -> i64 + Send>,
+            dyn FnMut(&[u8], &SockaddrStorage<Borrowed<sockaddr_storage>>, i64, i32, usize, i64) -> i64 + Send,
         >,
     >,
     on_empty: fn() -> i64,
@@ -96908,8 +94470,7 @@ impl AeronFlowControlStrategySmFuncSlot {
     where
         F: FnMut(&[u8], &SockaddrStorage<Borrowed<sockaddr_storage>>, i64, i32, usize, i64) -> i64 + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -97219,7 +94780,7 @@ impl<T: AeronFlowControlStrategySetupFuncCallback, P: CallbackPolicy> AeronFlowC
 #[doc = r" `lock()` instead. This avoids the slot's locks and per-call `Arc` clone."]
 #[derive(Clone)]
 pub struct AeronFlowControlStrategySetupFuncSlot {
-    callback: CallbackSlot<std::sync::Mutex<Box<dyn FnMut(&[u8], i64, i64, usize, i64) -> i64 + Send>>>,
+    callback: CallbackSlot<std::sync::Mutex<dyn FnMut(&[u8], i64, i64, usize, i64) -> i64 + Send>>,
     on_empty: fn() -> i64,
 }
 impl AeronFlowControlStrategySetupFuncSlot {
@@ -97235,8 +94796,7 @@ impl AeronFlowControlStrategySetupFuncSlot {
     where
         F: FnMut(&[u8], i64, i64, usize, i64) -> i64 + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -97528,7 +95088,7 @@ impl<T: AeronFlowControlStrategyErrorFuncCallback, P: CallbackPolicy> AeronFlowC
 #[derive(Clone)]
 pub struct AeronFlowControlStrategyErrorFuncSlot {
     callback: CallbackSlot<
-        std::sync::Mutex<Box<dyn FnMut(&[u8], &SockaddrStorage<Borrowed<sockaddr_storage>>, i64) -> () + Send>>,
+        std::sync::Mutex<dyn FnMut(&[u8], &SockaddrStorage<Borrowed<sockaddr_storage>>, i64) -> () + Send>,
     >,
     on_empty: fn() -> (),
 }
@@ -97545,8 +95105,7 @@ impl AeronFlowControlStrategyErrorFuncSlot {
     where
         F: FnMut(&[u8], &SockaddrStorage<Borrowed<sockaddr_storage>>, i64) -> () + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -97821,7 +95380,7 @@ impl<T: AeronFlowControlStrategyTriggerSendSetupFuncCallback, P: CallbackPolicy>
 #[derive(Clone)]
 pub struct AeronFlowControlStrategyTriggerSendSetupFuncSlot {
     callback: CallbackSlot<
-        std::sync::Mutex<Box<dyn FnMut(&[u8], &SockaddrStorage<Borrowed<sockaddr_storage>>, i64) -> () + Send>>,
+        std::sync::Mutex<dyn FnMut(&[u8], &SockaddrStorage<Borrowed<sockaddr_storage>>, i64) -> () + Send>,
     >,
     on_empty: fn() -> (),
 }
@@ -97838,8 +95397,7 @@ impl AeronFlowControlStrategyTriggerSendSetupFuncSlot {
     where
         F: FnMut(&[u8], &SockaddrStorage<Borrowed<sockaddr_storage>>, i64) -> () + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -98123,7 +95681,7 @@ impl<T: AeronFlowControlStrategyMaxRetransmissionLengthFuncCallback, P: Callback
 #[doc = r" `lock()` instead. This avoids the slot's locks and per-call `Arc` clone."]
 #[derive(Clone)]
 pub struct AeronFlowControlStrategyMaxRetransmissionLengthFuncSlot {
-    callback: CallbackSlot<std::sync::Mutex<Box<dyn FnMut(usize, usize, usize, usize) -> usize + Send>>>,
+    callback: CallbackSlot<std::sync::Mutex<dyn FnMut(usize, usize, usize, usize) -> usize + Send>>,
     on_empty: fn() -> usize,
 }
 impl AeronFlowControlStrategyMaxRetransmissionLengthFuncSlot {
@@ -98139,8 +95697,7 @@ impl AeronFlowControlStrategyMaxRetransmissionLengthFuncSlot {
     where
         F: FnMut(usize, usize, usize, usize) -> usize + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -98379,7 +95936,7 @@ impl<T: AeronCongestionControlStrategyShouldMeasureRttFuncCallback, P: CallbackP
 #[doc = r" `lock()` instead. This avoids the slot's locks and per-call `Arc` clone."]
 #[derive(Clone)]
 pub struct AeronCongestionControlStrategyShouldMeasureRttFuncSlot {
-    callback: CallbackSlot<std::sync::Mutex<Box<dyn FnMut(i64) -> bool + Send>>>,
+    callback: CallbackSlot<std::sync::Mutex<dyn FnMut(i64) -> bool + Send>>,
     on_empty: fn() -> bool,
 }
 impl AeronCongestionControlStrategyShouldMeasureRttFuncSlot {
@@ -98395,8 +95952,7 @@ impl AeronCongestionControlStrategyShouldMeasureRttFuncSlot {
     where
         F: FnMut(i64) -> bool + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -98588,7 +96144,7 @@ impl<T: AeronCongestionControlStrategyRttmSentFuncCallback, P: CallbackPolicy>
 #[doc = r" `lock()` instead. This avoids the slot's locks and per-call `Arc` clone."]
 #[derive(Clone)]
 pub struct AeronCongestionControlStrategyRttmSentFuncSlot {
-    callback: CallbackSlot<std::sync::Mutex<Box<dyn FnMut(i64) -> () + Send>>>,
+    callback: CallbackSlot<std::sync::Mutex<dyn FnMut(i64) -> () + Send>>,
     on_empty: fn() -> (),
 }
 impl AeronCongestionControlStrategyRttmSentFuncSlot {
@@ -98604,8 +96160,7 @@ impl AeronCongestionControlStrategyRttmSentFuncSlot {
     where
         F: FnMut(i64) -> () + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -98827,9 +96382,8 @@ impl<T: AeronCongestionControlStrategyRttmFuncCallback, P: CallbackPolicy>
 #[doc = r" `lock()` instead. This avoids the slot's locks and per-call `Arc` clone."]
 #[derive(Clone)]
 pub struct AeronCongestionControlStrategyRttmFuncSlot {
-    callback: CallbackSlot<
-        std::sync::Mutex<Box<dyn FnMut(i64, i64, &SockaddrStorage<Borrowed<sockaddr_storage>>) -> () + Send>>,
-    >,
+    callback:
+        CallbackSlot<std::sync::Mutex<dyn FnMut(i64, i64, &SockaddrStorage<Borrowed<sockaddr_storage>>) -> () + Send>>,
     on_empty: fn() -> (),
 }
 impl AeronCongestionControlStrategyRttmFuncSlot {
@@ -98845,8 +96399,7 @@ impl AeronCongestionControlStrategyRttmFuncSlot {
     where
         F: FnMut(i64, i64, &SockaddrStorage<Borrowed<sockaddr_storage>>) -> () + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -99071,7 +96624,7 @@ impl<T: AeronCongestionControlStrategyInitialWindowLengthFuncCallback, P: Callba
 #[doc = r" `lock()` instead. This avoids the slot's locks and per-call `Arc` clone."]
 #[derive(Clone)]
 pub struct AeronCongestionControlStrategyInitialWindowLengthFuncSlot {
-    callback: CallbackSlot<std::sync::Mutex<Box<dyn FnMut() -> i32 + Send>>>,
+    callback: CallbackSlot<std::sync::Mutex<dyn FnMut() -> i32 + Send>>,
     on_empty: fn() -> i32,
 }
 impl AeronCongestionControlStrategyInitialWindowLengthFuncSlot {
@@ -99087,8 +96640,7 @@ impl AeronCongestionControlStrategyInitialWindowLengthFuncSlot {
     where
         F: FnMut() -> i32 + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -99267,7 +96819,7 @@ impl<T: AeronCongestionControlStrategyMaxWindowLengthFuncCallback, P: CallbackPo
 #[doc = r" `lock()` instead. This avoids the slot's locks and per-call `Arc` clone."]
 #[derive(Clone)]
 pub struct AeronCongestionControlStrategyMaxWindowLengthFuncSlot {
-    callback: CallbackSlot<std::sync::Mutex<Box<dyn FnMut() -> i32 + Send>>>,
+    callback: CallbackSlot<std::sync::Mutex<dyn FnMut() -> i32 + Send>>,
     on_empty: fn() -> i32,
 }
 impl AeronCongestionControlStrategyMaxWindowLengthFuncSlot {
@@ -99283,8 +96835,7 @@ impl AeronCongestionControlStrategyMaxWindowLengthFuncSlot {
     where
         F: FnMut() -> i32 + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -99455,7 +97006,7 @@ impl<T: AeronAgentDoWorkFuncCallback, P: CallbackPolicy> AeronAgentDoWorkFuncCal
 #[doc = r" `lock()` instead. This avoids the slot's locks and per-call `Arc` clone."]
 #[derive(Clone)]
 pub struct AeronAgentDoWorkFuncSlot {
-    callback: CallbackSlot<std::sync::Mutex<Box<dyn FnMut() -> ::std::os::raw::c_int + Send>>>,
+    callback: CallbackSlot<std::sync::Mutex<dyn FnMut() -> ::std::os::raw::c_int + Send>>,
     on_empty: fn() -> ::std::os::raw::c_int,
 }
 impl AeronAgentDoWorkFuncSlot {
@@ -99471,8 +97022,7 @@ impl AeronAgentDoWorkFuncSlot {
     where
         F: FnMut() -> ::std::os::raw::c_int + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -99631,7 +97181,7 @@ impl<T: AeronAgentCloseFuncCallback, P: CallbackPolicy> AeronAgentCloseFuncCallb
 #[doc = r" `lock()` instead. This avoids the slot's locks and per-call `Arc` clone."]
 #[derive(Clone)]
 pub struct AeronAgentCloseFuncSlot {
-    callback: CallbackSlot<std::sync::Mutex<Box<dyn FnMut() -> () + Send>>>,
+    callback: CallbackSlot<std::sync::Mutex<dyn FnMut() -> () + Send>>,
     on_empty: fn() -> (),
 }
 impl AeronAgentCloseFuncSlot {
@@ -99647,8 +97197,7 @@ impl AeronAgentCloseFuncSlot {
     where
         F: FnMut() -> () + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -99840,7 +97389,7 @@ impl<T: AeronCountersReaderForeachMetadataFuncCallback, P: CallbackPolicy>
 #[doc = r" `lock()` instead. This avoids the slot's locks and per-call `Arc` clone."]
 #[derive(Clone)]
 pub struct AeronCountersReaderForeachMetadataFuncSlot {
-    callback: CallbackSlot<std::sync::Mutex<Box<dyn FnMut(i32, i32, &[u8], &[u8]) -> () + Send>>>,
+    callback: CallbackSlot<std::sync::Mutex<dyn FnMut(i32, i32, &[u8], &[u8]) -> () + Send>>,
     on_empty: fn() -> (),
 }
 impl AeronCountersReaderForeachMetadataFuncSlot {
@@ -99856,8 +97405,7 @@ impl AeronCountersReaderForeachMetadataFuncSlot {
     where
         F: FnMut(i32, i32, &[u8], &[u8]) -> () + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -100133,7 +97681,7 @@ impl<T: AeronDutyCycleTrackerUpdateFuncCallback, P: CallbackPolicy> AeronDutyCyc
 #[doc = r" `lock()` instead. This avoids the slot's locks and per-call `Arc` clone."]
 #[derive(Clone)]
 pub struct AeronDutyCycleTrackerUpdateFuncSlot {
-    callback: CallbackSlot<std::sync::Mutex<Box<dyn FnMut(i64) -> () + Send>>>,
+    callback: CallbackSlot<std::sync::Mutex<dyn FnMut(i64) -> () + Send>>,
     on_empty: fn() -> (),
 }
 impl AeronDutyCycleTrackerUpdateFuncSlot {
@@ -100149,8 +97697,7 @@ impl AeronDutyCycleTrackerUpdateFuncSlot {
     where
         F: FnMut(i64) -> () + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -100339,7 +97886,7 @@ impl<T: AeronDutyCycleTrackerMeasureAndUpdateFuncCallback, P: CallbackPolicy>
 #[doc = r" `lock()` instead. This avoids the slot's locks and per-call `Arc` clone."]
 #[derive(Clone)]
 pub struct AeronDutyCycleTrackerMeasureAndUpdateFuncSlot {
-    callback: CallbackSlot<std::sync::Mutex<Box<dyn FnMut(i64) -> () + Send>>>,
+    callback: CallbackSlot<std::sync::Mutex<dyn FnMut(i64) -> () + Send>>,
     on_empty: fn() -> (),
 }
 impl AeronDutyCycleTrackerMeasureAndUpdateFuncSlot {
@@ -100355,8 +97902,7 @@ impl AeronDutyCycleTrackerMeasureAndUpdateFuncSlot {
     where
         F: FnMut(i64) -> () + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -100555,7 +98101,7 @@ impl<T: AeronInt64CounterMapForEachFuncCallback, P: CallbackPolicy> AeronInt64Co
 #[doc = r" `lock()` instead. This avoids the slot's locks and per-call `Arc` clone."]
 #[derive(Clone)]
 pub struct AeronInt64CounterMapForEachFuncSlot {
-    callback: CallbackSlot<std::sync::Mutex<Box<dyn FnMut(i64, i64) -> () + Send>>>,
+    callback: CallbackSlot<std::sync::Mutex<dyn FnMut(i64, i64) -> () + Send>>,
     on_empty: fn() -> (),
 }
 impl AeronInt64CounterMapForEachFuncSlot {
@@ -100571,8 +98117,7 @@ impl AeronInt64CounterMapForEachFuncSlot {
     where
         F: FnMut(i64, i64) -> () + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -100773,7 +98318,7 @@ impl<T: AeronInt64CounterMapPredicateFuncCallback, P: CallbackPolicy> AeronInt64
 #[doc = r" `lock()` instead. This avoids the slot's locks and per-call `Arc` clone."]
 #[derive(Clone)]
 pub struct AeronInt64CounterMapPredicateFuncSlot {
-    callback: CallbackSlot<std::sync::Mutex<Box<dyn FnMut(i64, i64) -> bool + Send>>>,
+    callback: CallbackSlot<std::sync::Mutex<dyn FnMut(i64, i64) -> bool + Send>>,
     on_empty: fn() -> bool,
 }
 impl AeronInt64CounterMapPredicateFuncSlot {
@@ -100789,8 +98334,7 @@ impl AeronInt64CounterMapPredicateFuncSlot {
     where
         F: FnMut(i64, i64) -> bool + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -101020,14 +98564,12 @@ impl<T: AeronPortManagerGetManagedPortFuncCallback, P: CallbackPolicy> AeronPort
 pub struct AeronPortManagerGetManagedPortFuncSlot {
     callback: CallbackSlot<
         std::sync::Mutex<
-            Box<
-                dyn FnMut(
-                        &SockaddrStorage<Borrowed<sockaddr_storage>>,
-                        &AeronUdpChannel<Borrowed<aeron_udp_channel_t>>,
-                        &SockaddrStorage<Borrowed<sockaddr_storage>>,
-                    ) -> ::std::os::raw::c_int
-                    + Send,
-            >,
+            dyn FnMut(
+                    &SockaddrStorage<Borrowed<sockaddr_storage>>,
+                    &AeronUdpChannel<Borrowed<aeron_udp_channel_t>>,
+                    &SockaddrStorage<Borrowed<sockaddr_storage>>,
+                ) -> ::std::os::raw::c_int
+                + Send,
         >,
     >,
     on_empty: fn() -> ::std::os::raw::c_int,
@@ -101051,8 +98593,7 @@ impl AeronPortManagerGetManagedPortFuncSlot {
             + Send
             + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -101292,7 +98833,7 @@ impl<T: AeronPortManagerFreeManagedPortFuncCallback, P: CallbackPolicy> AeronPor
 #[doc = r" `lock()` instead. This avoids the slot's locks and per-call `Arc` clone."]
 #[derive(Clone)]
 pub struct AeronPortManagerFreeManagedPortFuncSlot {
-    callback: CallbackSlot<std::sync::Mutex<Box<dyn FnMut(&SockaddrStorage<Borrowed<sockaddr_storage>>) -> () + Send>>>,
+    callback: CallbackSlot<std::sync::Mutex<dyn FnMut(&SockaddrStorage<Borrowed<sockaddr_storage>>) -> () + Send>>,
     on_empty: fn() -> (),
 }
 impl AeronPortManagerFreeManagedPortFuncSlot {
@@ -101308,8 +98849,7 @@ impl AeronPortManagerFreeManagedPortFuncSlot {
     where
         F: FnMut(&SockaddrStorage<Borrowed<sockaddr_storage>>) -> () + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -101512,7 +99052,7 @@ impl<T: AeronEndOfLifeResourceFreeCallback, P: CallbackPolicy> AeronEndOfLifeRes
 #[doc = r" `lock()` instead. This avoids the slot's locks and per-call `Arc` clone."]
 #[derive(Clone)]
 pub struct AeronEndOfLifeResourceFreeSlot {
-    callback: CallbackSlot<std::sync::Mutex<Box<dyn FnMut() -> bool + Send>>>,
+    callback: CallbackSlot<std::sync::Mutex<dyn FnMut() -> bool + Send>>,
     on_empty: fn() -> bool,
 }
 impl AeronEndOfLifeResourceFreeSlot {
@@ -101528,8 +99068,7 @@ impl AeronEndOfLifeResourceFreeSlot {
     where
         F: FnMut() -> bool + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -101699,7 +99238,7 @@ impl<T: AeronSendChannelLossSupplierFuncCallback, P: CallbackPolicy> AeronSendCh
 #[doc = r" `lock()` instead. This avoids the slot's locks and per-call `Arc` clone."]
 #[derive(Clone)]
 pub struct AeronSendChannelLossSupplierFuncSlot {
-    callback: CallbackSlot<std::sync::Mutex<Box<dyn FnMut(*mut aeron_send_channel_endpoint_stct) -> () + Send>>>,
+    callback: CallbackSlot<std::sync::Mutex<dyn FnMut(*mut aeron_send_channel_endpoint_stct) -> () + Send>>,
     on_empty: fn() -> (),
 }
 impl AeronSendChannelLossSupplierFuncSlot {
@@ -101715,8 +99254,7 @@ impl AeronSendChannelLossSupplierFuncSlot {
     where
         F: FnMut(*mut aeron_send_channel_endpoint_stct) -> () + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -101919,7 +99457,7 @@ impl<T: AeronReceiveChannelLossSupplierFuncCallback, P: CallbackPolicy> AeronRec
 #[doc = r" `lock()` instead. This avoids the slot's locks and per-call `Arc` clone."]
 #[derive(Clone)]
 pub struct AeronReceiveChannelLossSupplierFuncSlot {
-    callback: CallbackSlot<std::sync::Mutex<Box<dyn FnMut(*mut aeron_receive_channel_endpoint_stct) -> () + Send>>>,
+    callback: CallbackSlot<std::sync::Mutex<dyn FnMut(*mut aeron_receive_channel_endpoint_stct) -> () + Send>>,
     on_empty: fn() -> (),
 }
 impl AeronReceiveChannelLossSupplierFuncSlot {
@@ -101935,8 +99473,7 @@ impl AeronReceiveChannelLossSupplierFuncSlot {
     where
         F: FnMut(*mut aeron_receive_channel_endpoint_stct) -> () + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -102141,7 +99678,7 @@ impl<T: AeronStrToPtrHashMapForEachFuncCallback, P: CallbackPolicy> AeronStrToPt
 #[doc = r" `lock()` instead. This avoids the slot's locks and per-call `Arc` clone."]
 #[derive(Clone)]
 pub struct AeronStrToPtrHashMapForEachFuncSlot {
-    callback: CallbackSlot<std::sync::Mutex<Box<dyn FnMut(&str, *mut ::std::os::raw::c_void) -> () + Send>>>,
+    callback: CallbackSlot<std::sync::Mutex<dyn FnMut(&str, *mut ::std::os::raw::c_void) -> () + Send>>,
     on_empty: fn() -> (),
 }
 impl AeronStrToPtrHashMapForEachFuncSlot {
@@ -102157,8 +99694,7 @@ impl AeronStrToPtrHashMapForEachFuncSlot {
     where
         F: FnMut(&str, *mut ::std::os::raw::c_void) -> () + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -102408,7 +99944,7 @@ impl<T: AeronInt64ToPtrHashMapForEachFuncCallback, P: CallbackPolicy> AeronInt64
 #[doc = r" `lock()` instead. This avoids the slot's locks and per-call `Arc` clone."]
 #[derive(Clone)]
 pub struct AeronInt64ToPtrHashMapForEachFuncSlot {
-    callback: CallbackSlot<std::sync::Mutex<Box<dyn FnMut(i64, *mut ::std::os::raw::c_void) -> () + Send>>>,
+    callback: CallbackSlot<std::sync::Mutex<dyn FnMut(i64, *mut ::std::os::raw::c_void) -> () + Send>>,
     on_empty: fn() -> (),
 }
 impl AeronInt64ToPtrHashMapForEachFuncSlot {
@@ -102424,8 +99960,7 @@ impl AeronInt64ToPtrHashMapForEachFuncSlot {
     where
         F: FnMut(i64, *mut ::std::os::raw::c_void) -> () + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -102646,7 +100181,7 @@ impl<T: AeronInt64ToPtrHashMapPredicateFuncCallback, P: CallbackPolicy> AeronInt
 #[doc = r" `lock()` instead. This avoids the slot's locks and per-call `Arc` clone."]
 #[derive(Clone)]
 pub struct AeronInt64ToPtrHashMapPredicateFuncSlot {
-    callback: CallbackSlot<std::sync::Mutex<Box<dyn FnMut(i64, *mut ::std::os::raw::c_void) -> bool + Send>>>,
+    callback: CallbackSlot<std::sync::Mutex<dyn FnMut(i64, *mut ::std::os::raw::c_void) -> bool + Send>>,
     on_empty: fn() -> bool,
 }
 impl AeronInt64ToPtrHashMapPredicateFuncSlot {
@@ -102662,8 +100197,7 @@ impl AeronInt64ToPtrHashMapPredicateFuncSlot {
     where
         F: FnMut(i64, *mut ::std::os::raw::c_void) -> bool + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -102896,7 +100430,7 @@ impl<T: AeronUriHostnameResolverFuncCallback, P: CallbackPolicy> AeronUriHostnam
 pub struct AeronUriHostnameResolverFuncSlot {
     callback: CallbackSlot<
         std::sync::Mutex<
-            Box<dyn FnMut(&str, &Addrinfo<Borrowed<addrinfo>>, *mut *mut addrinfo) -> ::std::os::raw::c_int + Send>,
+            dyn FnMut(&str, &Addrinfo<Borrowed<addrinfo>>, *mut *mut addrinfo) -> ::std::os::raw::c_int + Send,
         >,
     >,
     on_empty: fn() -> ::std::os::raw::c_int,
@@ -102914,8 +100448,7 @@ impl AeronUriHostnameResolverFuncSlot {
     where
         F: FnMut(&str, &Addrinfo<Borrowed<addrinfo>>, *mut *mut addrinfo) -> ::std::os::raw::c_int + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -103186,15 +100719,13 @@ impl<T: AeronIfaddrFuncCallback, P: CallbackPolicy> AeronIfaddrFuncCallback for 
 pub struct AeronIfaddrFuncSlot {
     callback: CallbackSlot<
         std::sync::Mutex<
-            Box<
-                dyn FnMut(
-                        &str,
-                        &Sockaddr<Borrowed<sockaddr>>,
-                        &Sockaddr<Borrowed<sockaddr>>,
-                        ::std::os::raw::c_uint,
-                    ) -> ::std::os::raw::c_int
-                    + Send,
-            >,
+            dyn FnMut(
+                    &str,
+                    &Sockaddr<Borrowed<sockaddr>>,
+                    &Sockaddr<Borrowed<sockaddr>>,
+                    ::std::os::raw::c_uint,
+                ) -> ::std::os::raw::c_int
+                + Send,
         >,
     >,
     on_empty: fn() -> ::std::os::raw::c_int,
@@ -103219,8 +100750,7 @@ impl AeronIfaddrFuncSlot {
             + Send
             + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -103481,7 +101011,7 @@ impl<T: AeronRetransmitHandlerResendFuncCallback, P: CallbackPolicy> AeronRetran
 #[doc = r" `lock()` instead. This avoids the slot's locks and per-call `Arc` clone."]
 #[derive(Clone)]
 pub struct AeronRetransmitHandlerResendFuncSlot {
-    callback: CallbackSlot<std::sync::Mutex<Box<dyn FnMut(i32, i32, usize) -> ::std::os::raw::c_int + Send>>>,
+    callback: CallbackSlot<std::sync::Mutex<dyn FnMut(i32, i32, usize) -> ::std::os::raw::c_int + Send>>,
     on_empty: fn() -> ::std::os::raw::c_int,
 }
 impl AeronRetransmitHandlerResendFuncSlot {
@@ -103497,8 +101027,7 @@ impl AeronRetransmitHandlerResendFuncSlot {
     where
         F: FnMut(i32, i32, usize) -> ::std::os::raw::c_int + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -103730,7 +101259,7 @@ impl<T: AeronLossGeneratorShouldDropFrameSimpleFuncCallback, P: CallbackPolicy>
 #[doc = r" `lock()` instead. This avoids the slot's locks and per-call `Arc` clone."]
 #[derive(Clone)]
 pub struct AeronLossGeneratorShouldDropFrameSimpleFuncSlot {
-    callback: CallbackSlot<std::sync::Mutex<Box<dyn FnMut(*const sockaddr_storage, &[u8]) -> bool + Send>>>,
+    callback: CallbackSlot<std::sync::Mutex<dyn FnMut(*const sockaddr_storage, &[u8]) -> bool + Send>>,
     on_empty: fn() -> bool,
 }
 impl AeronLossGeneratorShouldDropFrameSimpleFuncSlot {
@@ -103746,8 +101275,7 @@ impl AeronLossGeneratorShouldDropFrameSimpleFuncSlot {
     where
         F: FnMut(*const sockaddr_storage, &[u8]) -> bool + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -104034,7 +101562,7 @@ impl<T: AeronLossGeneratorShouldDropFrameDetailedFuncCallback, P: CallbackPolicy
 #[derive(Clone)]
 pub struct AeronLossGeneratorShouldDropFrameDetailedFuncSlot {
     callback: CallbackSlot<
-        std::sync::Mutex<Box<dyn FnMut(*const sockaddr_storage, *const u8, i32, i32, i32, i32, i32) -> bool + Send>>,
+        std::sync::Mutex<dyn FnMut(*const sockaddr_storage, *const u8, i32, i32, i32, i32, i32) -> bool + Send>,
     >,
     on_empty: fn() -> bool,
 }
@@ -104051,8 +101579,7 @@ impl AeronLossGeneratorShouldDropFrameDetailedFuncSlot {
     where
         F: FnMut(*const sockaddr_storage, *const u8, i32, i32, i32, i32, i32) -> bool + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -104345,7 +101872,7 @@ impl<T: AeronInt64ToTaggedPtrHashMapForEachFuncCallback, P: CallbackPolicy>
 #[doc = r" `lock()` instead. This avoids the slot's locks and per-call `Arc` clone."]
 #[derive(Clone)]
 pub struct AeronInt64ToTaggedPtrHashMapForEachFuncSlot {
-    callback: CallbackSlot<std::sync::Mutex<Box<dyn FnMut(i64, u32, *mut ::std::os::raw::c_void) -> () + Send>>>,
+    callback: CallbackSlot<std::sync::Mutex<dyn FnMut(i64, u32, *mut ::std::os::raw::c_void) -> () + Send>>,
     on_empty: fn() -> (),
 }
 impl AeronInt64ToTaggedPtrHashMapForEachFuncSlot {
@@ -104361,8 +101888,7 @@ impl AeronInt64ToTaggedPtrHashMapForEachFuncSlot {
     where
         F: FnMut(i64, u32, *mut ::std::os::raw::c_void) -> () + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -104604,7 +102130,7 @@ impl<T: AeronInt64ToTaggedPtrHashMapPredicateFuncCallback, P: CallbackPolicy>
 #[doc = r" `lock()` instead. This avoids the slot's locks and per-call `Arc` clone."]
 #[derive(Clone)]
 pub struct AeronInt64ToTaggedPtrHashMapPredicateFuncSlot {
-    callback: CallbackSlot<std::sync::Mutex<Box<dyn FnMut(i64, u32, *mut ::std::os::raw::c_void) -> bool + Send>>>,
+    callback: CallbackSlot<std::sync::Mutex<dyn FnMut(i64, u32, *mut ::std::os::raw::c_void) -> bool + Send>>,
     on_empty: fn() -> bool,
 }
 impl AeronInt64ToTaggedPtrHashMapPredicateFuncSlot {
@@ -104620,8 +102146,7 @@ impl AeronInt64ToTaggedPtrHashMapPredicateFuncSlot {
     where
         F: FnMut(i64, u32, *mut ::std::os::raw::c_void) -> bool + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -104858,7 +102383,7 @@ impl<T: AeronTermGapScannerGapDetectedFuncCallback, P: CallbackPolicy> AeronTerm
 #[doc = r" `lock()` instead. This avoids the slot's locks and per-call `Arc` clone."]
 #[derive(Clone)]
 pub struct AeronTermGapScannerGapDetectedFuncSlot {
-    callback: CallbackSlot<std::sync::Mutex<Box<dyn FnMut(i32, i32, usize) -> () + Send>>>,
+    callback: CallbackSlot<std::sync::Mutex<dyn FnMut(i32, i32, usize) -> () + Send>>,
     on_empty: fn() -> (),
 }
 impl AeronTermGapScannerGapDetectedFuncSlot {
@@ -104874,8 +102399,7 @@ impl AeronTermGapScannerGapDetectedFuncSlot {
     where
         F: FnMut(i32, i32, usize) -> () + Send + 'static,
     {
-        self.callback
-            .set(std::sync::Arc::new(std::sync::Mutex::new(Box::new(callback))));
+        self.callback.set(std::sync::Arc::new(std::sync::Mutex::new(callback)));
     }
     #[doc = r" Removes the callback. Calls already using it can finish."]
     pub fn clear(&self) {
@@ -105047,4 +102571,3 @@ unsafe extern "C" fn aeron_term_gap_scanner_on_gap_detected_func_t_callback_for_
         closure(term_id.into(), term_offset.into(), length.into())
     })
 }
-
