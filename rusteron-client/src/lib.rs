@@ -1080,6 +1080,7 @@ mod tests {
             rusteron_media_driver::AeronDriver::launch_embedded(media_driver_ctx.clone(), false);
 
         let ctx = AeronContext::new()?;
+        ctx.set_use_conductor_agent_invoker(true)?;
         // SAFETY: this expression consumes the text before any context mutation
         ctx.set_dir(&unsafe { media_driver_ctx.get_dir() }.into_c_string())?;
         let aeron = Aeron::new(&ctx)?;
@@ -1093,9 +1094,17 @@ mod tests {
                 dropped: dropped.clone(),
             })
         };
-        aeron.add_close_handler(&AeronCloseClientPair::new(Some(&watched()))?)?;
-        aeron.add_available_counter_handler(&AeronAvailableCounterPair::new(Some(&watched()))?)?;
-        aeron.add_unavailable_counter_handler(&AeronUnavailableCounterPair::new(Some(&watched()))?)?;
+        let close_pair = AeronCloseClientPair::new(Some(&watched()))?;
+        let available_pair = AeronAvailableCounterPair::new(Some(&watched()))?;
+        let unavailable_pair = AeronUnavailableCounterPair::new(Some(&watched()))?;
+        aeron.add_close_handler(&close_pair)?;
+        aeron.add_available_counter_handler(&available_pair)?;
+        aeron.add_unavailable_counter_handler(&unavailable_pair)?;
+        aeron.remove_available_counter_handler(&available_pair)?;
+        aeron.remove_unavailable_counter_handler(&unavailable_pair)?;
+        aeron.remove_close_handler(&close_pair)?;
+        aeron.add_close_handler(&close_pair)?;
+        drop((close_pair, available_pair, unavailable_pair));
         assert_eq!(
             dropped.load(Ordering::SeqCst),
             0,
@@ -4776,6 +4785,46 @@ mod tests {
             counters
                 .find_by_counter_type_and_registration_id(AeronCounterTypeId::PublisherLimit, -12345)
                 .is_none()
+        );
+
+        let mut expected = Vec::new();
+        counters.foreach_counter_fn(|_, id, type_id, key, _| {
+            if type_id == AeronCounterTypeId::PublisherLimit.code() {
+                expected.push((id, key.to_vec()));
+            }
+        });
+        assert!(!expected.is_empty());
+        let mut visited = Vec::new();
+        assert!(
+            counters
+                .find_by_type_id(AeronCounterTypeId::PublisherLimit.code(), |key| {
+                    visited.push(key.to_vec());
+                    false
+                })
+                .is_none()
+        );
+        assert_eq!(visited, expected.iter().map(|(_, key)| key.clone()).collect::<Vec<_>>());
+        assert_eq!(
+            counters.find_by_type_id(AeronCounterTypeId::PublisherLimit.code(), |_| true),
+            Some(expected[0].0)
+        );
+        let mut called = false;
+        assert!(
+            counters
+                .find_by_type_id(i32::MIN, |_| {
+                    called = true;
+                    true
+                })
+                .is_none()
+        );
+        assert!(!called);
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            counters.find_by_type_id(AeronCounterTypeId::PublisherLimit.code(), |_| panic!("predicate panic"));
+        }));
+        assert!(panic.is_err());
+        assert_eq!(
+            counters.find_by_type_id(AeronCounterTypeId::PublisherLimit.code(), |_| true),
+            Some(expected[0].0)
         );
 
         drop(publisher);

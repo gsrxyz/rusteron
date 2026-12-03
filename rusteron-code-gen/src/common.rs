@@ -1707,6 +1707,13 @@ pub enum Media {
 }
 
 impl Media {
+    pub const fn as_c_str(&self) -> &'static std::ffi::CStr {
+        match self {
+            Media::Ipc => c"ipc",
+            Media::Udp => c"udp",
+        }
+    }
+
     pub const fn as_str(&self) -> &'static str {
         match self {
             Media::Ipc => "ipc",
@@ -1726,6 +1733,14 @@ pub enum ControlMode {
 }
 
 impl ControlMode {
+    pub const fn as_c_str(&self) -> &'static std::ffi::CStr {
+        match self {
+            ControlMode::Manual => c"manual",
+            ControlMode::Dynamic => c"dynamic",
+            ControlMode::Response => c"response",
+        }
+    }
+
     pub const fn as_str(&self) -> &'static str {
         match self {
             ControlMode::Manual => "manual",

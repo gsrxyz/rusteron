@@ -1,3 +1,4 @@
+
 type aeron_client_registering_resource_t = aeron_client_registering_resource_stct;
 unsafe impl NativeResource for aeron_agent_runner_t {
     type Policy = LocalResource;
@@ -1996,6 +1997,12 @@ pub enum Media {
     Udp,
 }
 impl Media {
+    pub const fn as_c_str(&self) -> &'static std::ffi::CStr {
+        match self {
+            Media::Ipc => c"ipc",
+            Media::Udp => c"udp",
+        }
+    }
     pub const fn as_str(&self) -> &'static str {
         match self {
             Media::Ipc => "ipc",
@@ -2013,6 +2020,13 @@ pub enum ControlMode {
     Response,
 }
 impl ControlMode {
+    pub const fn as_c_str(&self) -> &'static std::ffi::CStr {
+        match self {
+            ControlMode::Manual => c"manual",
+            ControlMode::Dynamic => c"dynamic",
+            ControlMode::Response => c"response",
+        }
+    }
     pub const fn as_str(&self) -> &'static str {
         match self {
             ControlMode::Manual => "manual",
@@ -37959,195 +37973,6 @@ impl<S: ResourceStorage<aeron_t>> Aeron<S> {
             }
         }
     }
-    #[inline]
-    #[doc = "Add a handler to be called when a new counter becomes available."]
-    #[doc = ""]
-    #[doc = " NOTE: This function blocks until the handler is added by the client conductor thread."]
-    #[doc = ""]
-    #[doc = "# Parameters\n \n - `pair` holding the handler to call and a clientd to pass when called."]
-    #[doc = " \n# Return\n 0 for success and -1 for error"]
-    pub fn add_available_counter_handler(&self, pair: &AeronAvailableCounterPair) -> Result<i32, AeronCError> {
-        unsafe {
-            #[cfg(feature = "log-c-bindings")]
-            log::info!(
-                "{}({})",
-                stringify!(aeron_add_available_counter_handler),
-                [
-                    concat!("client", ": ", stringify!(*mut aeron_t)).to_string(),
-                    concat!("pair", ": ", stringify!(*mut aeron_on_available_counter_pair_t)).to_string()
-                ]
-                .join(", ")
-            );
-            let result = aeron_add_available_counter_handler(self.get_inner(), pair.get_inner());
-            if result >= 0 {
-                if let Some(__inner) = self.inner.as_owned() {
-                    __inner.add_handle_dependency(pair);
-                }
-            }
-            #[cfg(feature = "log-c-bindings")]
-            log::info!("  -> {:?}", result);
-            if result < 0 {
-                return Err(AeronCError::from_code(result));
-            } else {
-                return Ok(result);
-            }
-        }
-    }
-    #[inline]
-    #[doc = "Remove a previously added handler to be called when a new counter becomes available."]
-    #[doc = ""]
-    #[doc = " NOTE: This function blocks until the handler is removed by the client conductor thread."]
-    #[doc = ""]
-    #[doc = "# Parameters\n \n - `pair` holding the handler to call and a clientd to pass when called."]
-    #[doc = " \n# Return\n 0 for success and -1 for error"]
-    pub fn remove_available_counter_handler(&self, pair: &AeronAvailableCounterPair) -> Result<i32, AeronCError> {
-        unsafe {
-            #[cfg(feature = "log-c-bindings")]
-            log::info!(
-                "{}({})",
-                stringify!(aeron_remove_available_counter_handler),
-                [
-                    concat!("client", ": ", stringify!(*mut aeron_t)).to_string(),
-                    concat!("pair", ": ", stringify!(*mut aeron_on_available_counter_pair_t)).to_string()
-                ]
-                .join(", ")
-            );
-            let result = aeron_remove_available_counter_handler(self.get_inner(), pair.get_inner());
-            #[cfg(feature = "log-c-bindings")]
-            log::info!("  -> {:?}", result);
-            if result < 0 {
-                return Err(AeronCError::from_code(result));
-            } else {
-                return Ok(result);
-            }
-        }
-    }
-    #[inline]
-    #[doc = "Add a handler to be called when a new counter becomes unavailable or goes away."]
-    #[doc = ""]
-    #[doc = " NOTE: This function blocks until the handler is added by the client conductor thread."]
-    #[doc = ""]
-    #[doc = "# Parameters\n \n - `pair` holding the handler to call and a clientd to pass when called."]
-    #[doc = " \n# Return\n 0 for success and -1 for error"]
-    pub fn add_unavailable_counter_handler(&self, pair: &AeronUnavailableCounterPair) -> Result<i32, AeronCError> {
-        unsafe {
-            #[cfg(feature = "log-c-bindings")]
-            log::info!(
-                "{}({})",
-                stringify!(aeron_add_unavailable_counter_handler),
-                [
-                    concat!("client", ": ", stringify!(*mut aeron_t)).to_string(),
-                    concat!("pair", ": ", stringify!(*mut aeron_on_unavailable_counter_pair_t)).to_string()
-                ]
-                .join(", ")
-            );
-            let result = aeron_add_unavailable_counter_handler(self.get_inner(), pair.get_inner());
-            if result >= 0 {
-                if let Some(__inner) = self.inner.as_owned() {
-                    __inner.add_handle_dependency(pair);
-                }
-            }
-            #[cfg(feature = "log-c-bindings")]
-            log::info!("  -> {:?}", result);
-            if result < 0 {
-                return Err(AeronCError::from_code(result));
-            } else {
-                return Ok(result);
-            }
-        }
-    }
-    #[inline]
-    #[doc = "Remove a previously added handler to be called when a new counter becomes unavailable or goes away."]
-    #[doc = ""]
-    #[doc = " NOTE: This function blocks until the handler is removed by the client conductor thread."]
-    #[doc = ""]
-    #[doc = "# Parameters\n \n - `pair` holding the handler to call and a clientd to pass when called."]
-    #[doc = " \n# Return\n 0 for success and -1 for error"]
-    pub fn remove_unavailable_counter_handler(&self, pair: &AeronUnavailableCounterPair) -> Result<i32, AeronCError> {
-        unsafe {
-            #[cfg(feature = "log-c-bindings")]
-            log::info!(
-                "{}({})",
-                stringify!(aeron_remove_unavailable_counter_handler),
-                [
-                    concat!("client", ": ", stringify!(*mut aeron_t)).to_string(),
-                    concat!("pair", ": ", stringify!(*mut aeron_on_unavailable_counter_pair_t)).to_string()
-                ]
-                .join(", ")
-            );
-            let result = aeron_remove_unavailable_counter_handler(self.get_inner(), pair.get_inner());
-            #[cfg(feature = "log-c-bindings")]
-            log::info!("  -> {:?}", result);
-            if result < 0 {
-                return Err(AeronCError::from_code(result));
-            } else {
-                return Ok(result);
-            }
-        }
-    }
-    #[inline]
-    #[doc = "Add a handler to be called when client is closed."]
-    #[doc = ""]
-    #[doc = " NOTE: This function blocks until the handler is added by the client conductor thread."]
-    #[doc = ""]
-    #[doc = "# Parameters\n \n - `pair` holding the handler to call and a clientd to pass when called."]
-    #[doc = " \n# Return\n 0 for success and -1 for error"]
-    pub fn add_close_handler(&self, pair: &AeronCloseClientPair) -> Result<i32, AeronCError> {
-        unsafe {
-            #[cfg(feature = "log-c-bindings")]
-            log::info!(
-                "{}({})",
-                stringify!(aeron_add_close_handler),
-                [
-                    concat!("client", ": ", stringify!(*mut aeron_t)).to_string(),
-                    concat!("pair", ": ", stringify!(*mut aeron_on_close_client_pair_t)).to_string()
-                ]
-                .join(", ")
-            );
-            let result = aeron_add_close_handler(self.get_inner(), pair.get_inner());
-            if result >= 0 {
-                if let Some(__inner) = self.inner.as_owned() {
-                    __inner.add_handle_dependency(pair);
-                }
-            }
-            #[cfg(feature = "log-c-bindings")]
-            log::info!("  -> {:?}", result);
-            if result < 0 {
-                return Err(AeronCError::from_code(result));
-            } else {
-                return Ok(result);
-            }
-        }
-    }
-    #[inline]
-    #[doc = "Remove a previously added handler to be called when client is closed."]
-    #[doc = ""]
-    #[doc = " NOTE: This function blocks until the handler is removed by the client conductor thread."]
-    #[doc = ""]
-    #[doc = "# Parameters\n \n - `pair` holding the handler to call and a clientd to pass when called."]
-    #[doc = " \n# Return\n 0 for success and -1 for error"]
-    pub fn remove_close_handler(&self, pair: &AeronCloseClientPair) -> Result<i32, AeronCError> {
-        unsafe {
-            #[cfg(feature = "log-c-bindings")]
-            log::info!(
-                "{}({})",
-                stringify!(aeron_remove_close_handler),
-                [
-                    concat!("client", ": ", stringify!(*mut aeron_t)).to_string(),
-                    concat!("pair", ": ", stringify!(*mut aeron_on_close_client_pair_t)).to_string()
-                ]
-                .join(", ")
-            );
-            let result = aeron_remove_close_handler(self.get_inner(), pair.get_inner());
-            #[cfg(feature = "log-c-bindings")]
-            log::info!("  -> {:?}", result);
-            if result < 0 {
-                return Err(AeronCError::from_code(result));
-            } else {
-                return Ok(result);
-            }
-        }
-    }
     #[doc = r" Borrow this handle without cloning its owner."]
     #[inline(always)]
     pub fn as_ref(&self) -> Ref<'_, Self> {
@@ -39720,7 +39545,7 @@ impl AeronUriStringBuilder {
     pub fn reliable(&self, value: bool) -> Result<&Self, AeronCError> {
         let key = std::ffi::CStr::from_bytes_until_nul(AERON_UDP_CHANNEL_RELIABLE_KEY)
             .map_err(|_| AeronCError::from_code(PARSE_CSTR_ERROR_CODE))?;
-        self.put_str(key, if value { "true" } else { "false" })?;
+        self.put(key, if value { c"true" } else { c"false" })?;
         Ok(self)
     }
     #[doc = "Set the URI parameter named by `AERON_UDP_CHANNEL_TTL_KEY`."]
@@ -39755,7 +39580,7 @@ impl AeronUriStringBuilder {
     pub fn control_mode(&self, value: ControlMode) -> Result<&Self, AeronCError> {
         let key = std::ffi::CStr::from_bytes_until_nul(AERON_UDP_CHANNEL_CONTROL_MODE_KEY)
             .map_err(|_| AeronCError::from_code(PARSE_CSTR_ERROR_CODE))?;
-        self.put_str(key, value.as_str())?;
+        self.put(key, value.as_c_str())?;
         Ok(self)
     }
     #[doc = "Set the URI parameter named by `AERON_URI_INITIAL_TERM_ID_KEY`."]
@@ -39815,21 +39640,21 @@ impl AeronUriStringBuilder {
     pub fn sparse_term(&self, value: bool) -> Result<&Self, AeronCError> {
         let key = std::ffi::CStr::from_bytes_until_nul(AERON_URI_SPARSE_TERM_KEY)
             .map_err(|_| AeronCError::from_code(PARSE_CSTR_ERROR_CODE))?;
-        self.put_str(key, if value { "true" } else { "false" })?;
+        self.put(key, if value { c"true" } else { c"false" })?;
         Ok(self)
     }
     #[doc = "Set the URI parameter named by `AERON_URI_EOS_KEY`."]
     pub fn eos(&self, value: bool) -> Result<&Self, AeronCError> {
         let key = std::ffi::CStr::from_bytes_until_nul(AERON_URI_EOS_KEY)
             .map_err(|_| AeronCError::from_code(PARSE_CSTR_ERROR_CODE))?;
-        self.put_str(key, if value { "true" } else { "false" })?;
+        self.put(key, if value { c"true" } else { c"false" })?;
         Ok(self)
     }
     #[doc = "Set the URI parameter named by `AERON_URI_TETHER_KEY`."]
     pub fn tether(&self, value: bool) -> Result<&Self, AeronCError> {
         let key = std::ffi::CStr::from_bytes_until_nul(AERON_URI_TETHER_KEY)
             .map_err(|_| AeronCError::from_code(PARSE_CSTR_ERROR_CODE))?;
-        self.put_str(key, if value { "true" } else { "false" })?;
+        self.put(key, if value { c"true" } else { c"false" })?;
         Ok(self)
     }
     #[doc = "Set the URI parameter named by `AERON_URI_TAGS_KEY`."]
@@ -39850,14 +39675,14 @@ impl AeronUriStringBuilder {
     pub fn group(&self, value: bool) -> Result<&Self, AeronCError> {
         let key = std::ffi::CStr::from_bytes_until_nul(AERON_URI_GROUP_KEY)
             .map_err(|_| AeronCError::from_code(PARSE_CSTR_ERROR_CODE))?;
-        self.put_str(key, if value { "true" } else { "false" })?;
+        self.put(key, if value { c"true" } else { c"false" })?;
         Ok(self)
     }
     #[doc = "Set the URI parameter named by `AERON_URI_REJOIN_KEY`."]
     pub fn rejoin(&self, value: bool) -> Result<&Self, AeronCError> {
         let key = std::ffi::CStr::from_bytes_until_nul(AERON_URI_REJOIN_KEY)
             .map_err(|_| AeronCError::from_code(PARSE_CSTR_ERROR_CODE))?;
-        self.put_str(key, if value { "true" } else { "false" })?;
+        self.put(key, if value { c"true" } else { c"false" })?;
         Ok(self)
     }
     #[doc = "Set the URI parameter named by `AERON_URI_FC_KEY`."]
@@ -39885,14 +39710,14 @@ impl AeronUriStringBuilder {
     pub fn spies_simulate_connection(&self, value: bool) -> Result<&Self, AeronCError> {
         let key = std::ffi::CStr::from_bytes_until_nul(AERON_URI_SPIES_SIMULATE_CONNECTION_KEY)
             .map_err(|_| AeronCError::from_code(PARSE_CSTR_ERROR_CODE))?;
-        self.put_str(key, if value { "true" } else { "false" })?;
+        self.put(key, if value { c"true" } else { c"false" })?;
         Ok(self)
     }
     #[doc = "Set the URI parameter named by `AERON_URI_ATS_KEY`."]
     pub fn ats(&self, value: bool) -> Result<&Self, AeronCError> {
         let key = std::ffi::CStr::from_bytes_until_nul(AERON_URI_ATS_KEY)
             .map_err(|_| AeronCError::from_code(PARSE_CSTR_ERROR_CODE))?;
-        self.put_str(key, if value { "true" } else { "false" })?;
+        self.put(key, if value { c"true" } else { c"false" })?;
         Ok(self)
     }
     #[doc = "Set the URI parameter named by `AERON_URI_SOCKET_SNDBUF_KEY`."]
@@ -40027,7 +39852,7 @@ impl AeronUriStringBuilder {
     pub fn media(&self, value: Media) -> Result<&Self, AeronCError> {
         let key = std::ffi::CStr::from_bytes_until_nul(AERON_URI_STRING_BUILDER_MEDIA_KEY)
             .map_err(|_| AeronCError::from_code(PARSE_CSTR_ERROR_CODE))?;
-        self.put_str(key, value.as_str())?;
+        self.put(key, value.as_c_str())?;
         Ok(self)
     }
 }
@@ -51030,3 +50855,4 @@ unsafe extern "C" fn aeron_agent_on_close_func_t_callback_for_once_closure_catch
         closure()
     })
 }
+

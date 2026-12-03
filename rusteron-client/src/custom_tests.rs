@@ -2,6 +2,40 @@
 use super::*;
 
 #[test]
+fn failed_handler_registration_retains_the_callback_until_client_cleanup() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct Watched(Arc<AtomicUsize>);
+    impl Drop for Watched {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    impl AeronCloseClientCallback for Watched {
+        fn handle_aeron_on_close_client(&mut self) {}
+    }
+    unsafe extern "C" fn reject_registration(_: *mut aeron_t, pair: *mut aeron_on_close_client_pair_t) -> i32 {
+        // SAFETY: the native null-client check returns before submitting a command.
+        unsafe { aeron_add_close_handler(std::ptr::null_mut(), pair) }
+    }
+
+    let driver = rusteron_media_driver::testing::EmbeddedDriver::launch().unwrap();
+    let client = Aeron::connect_dir(driver.dir()).unwrap();
+    let dropped = Arc::new(AtomicUsize::new(0));
+    let pair = AeronCloseClientPair::new(Some(&SharedHandler::new_shared(Watched(dropped.clone())))).unwrap();
+    // SAFETY: the native validation error cannot leave a command queued.
+    let result = unsafe { client.update_client_handler(&pair, true, "reject_registration", reject_registration) };
+    assert!(result.is_err());
+    drop(pair);
+    assert_eq!(dropped.load(Ordering::SeqCst), 0);
+    drop(client);
+    assert_eq!(dropped.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn publication_error_copy_keeps_the_full_frame_after_the_source_drops() {
     #[repr(C)]
     struct Frame {
@@ -718,4 +752,68 @@ fn uri_timestamp_offsets_accept_reserved_as_a_value() -> Result<(), AeronCError>
     assert!(channel.contains("channel-rcv-ts-offset=reserved"));
     assert!(channel.contains("channel-snd-ts-offset=reserved"));
     Ok(())
+}
+
+#[test]
+fn fixed_uri_values_match_native_put_after_replacement() {
+    let builder = AeronUriStringBuilder::ipc().unwrap();
+    let expected = AeronUriStringBuilder::ipc().unwrap();
+    builder.init_new().unwrap();
+    expected.init_new().unwrap();
+    for media in [Media::Ipc, Media::Udp] {
+        builder.media(media).unwrap();
+        expected.put(c"__media", &media.as_str().into_c_string()).unwrap();
+        // SAFETY: the comparison ends before the next builder mutation.
+        assert_eq!(unsafe { builder.get(c"__media") }, media.as_str());
+        // SAFETY: both builders remain unchanged during the comparison.
+        assert_eq!(unsafe { builder.get(c"__media") }, unsafe { expected.get(c"__media") });
+    }
+    for mode in [ControlMode::Manual, ControlMode::Dynamic, ControlMode::Response] {
+        builder.control_mode(mode).unwrap();
+        expected.put(c"control-mode", &mode.as_str().into_c_string()).unwrap();
+        // SAFETY: the comparison ends before the next builder mutation.
+        assert_eq!(unsafe { builder.get(c"control-mode") }, mode.as_str());
+        // SAFETY: both builders remain unchanged during the comparison.
+        assert_eq!(unsafe { builder.get(c"control-mode") }, unsafe {
+            expected.get(c"control-mode")
+        });
+    }
+    for value in [true, false, true] {
+        let text = if value { "true" } else { "false" };
+        for key in [
+            c"sparse",
+            c"reliable",
+            c"eos",
+            c"tether",
+            c"group",
+            c"rejoin",
+            c"ssc",
+            c"ats",
+        ] {
+            expected.put(key, &text.into_c_string()).unwrap();
+        }
+        builder.sparse_term(value).unwrap();
+        builder.reliable(value).unwrap();
+        builder.eos(value).unwrap();
+        builder.tether(value).unwrap();
+        builder.group(value).unwrap();
+        builder.rejoin(value).unwrap();
+        builder.spies_simulate_connection(value).unwrap();
+        builder.ats(value).unwrap();
+        for key in [
+            c"sparse",
+            c"reliable",
+            c"eos",
+            c"tether",
+            c"group",
+            c"rejoin",
+            c"ssc",
+            c"ats",
+        ] {
+            // SAFETY: the comparison ends before the next builder mutation.
+            assert_eq!(unsafe { builder.get(key) }, text);
+            // SAFETY: both builders remain unchanged during the comparison.
+            assert_eq!(unsafe { builder.get(key) }, unsafe { expected.get(key) });
+        }
+    }
 }

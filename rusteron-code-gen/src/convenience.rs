@@ -606,11 +606,11 @@ fn uri_methods(wrapper: &CWrapper, constants: &[crate::Arg]) -> TokenStream {
                 UriValue::Byte => (quote! { u8 }, quote! { put_int32 }, quote! { i32::from(value) }),
                 UriValue::Bool => (
                     quote! { bool },
-                    quote! { put_str },
-                    quote! { if value { "true" } else { "false" } },
+                    quote! { put },
+                    quote! { if value { c"true" } else { c"false" } },
                 ),
-                UriValue::Media => (quote! { Media }, quote! { put_str }, quote! { value.as_str() }),
-                UriValue::ControlMode => (quote! { ControlMode }, quote! { put_str }, quote! { value.as_str() }),
+                UriValue::Media => (quote! { Media }, quote! { put }, quote! { value.as_c_str() }),
+                UriValue::ControlMode => (quote! { ControlMode }, quote! { put }, quote! { value.as_c_str() }),
             };
             let duration = if matches!(kind, UriValue::Nanos) && !has_method(wrapper, &format!("{name}_duration")) {
                 let duration = format_ident!("{name}_duration");

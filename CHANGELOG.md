@@ -4,6 +4,13 @@ Main changes, newest first, grouped by published crate version. Release-only
 commits, build logs, and changes later reverted or superseded are omitted.
 Early history predating the available release tags is grouped separately.
 
+## 0.3.5
+
+- Redact archive credentials in debug
+- URI sparse setter improvements
+- Counter key search improvements
+- Counter and close handlers are retained even when adding them fails
+
 ## 0.3.4
 
 - Added `AeronArchiveContext::set_credentials` for binary credentials and

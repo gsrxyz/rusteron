@@ -99,7 +99,7 @@ fn deleting_one_proxy_clone_keeps_the_other_usable() {
     let driver = rusteron_media_driver::testing::EmbeddedDriver::launch().unwrap();
     let client = Aeron::connect_dir(driver.dir()).unwrap();
     let publication = client
-        .add_exclusive_publication(c"aeron:ipc", 87123, Duration::from_secs(5))
+        .add_exclusive_publication(c"aeron:ipc?term-length=64k", 87123, Duration::from_secs(5))
         .unwrap();
     let context = AeronArchiveContext::new().unwrap();
     context.set_aeron(&client).unwrap();
