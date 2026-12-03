@@ -80,7 +80,7 @@ fn credentials_buffers_are_freed_by_native_callback_and_supplier_replacement_is_
 }
 
 #[test]
-fn static_credentials_copy_input_and_survive_context_replacement() {
+fn credential_views_keep_their_unreturned_buffers_until_context_drop() {
     let mut context = AeronArchiveContext::new().unwrap();
     let mut bytes = vec![1, 0, 0xff];
     context.set_credentials(&bytes).unwrap();
@@ -96,6 +96,7 @@ fn static_credentials_copy_input_and_survive_context_replacement() {
     let supplier = context.credentials_supplier();
     let first = supplier.encoded_credentials().unwrap();
     let second = supplier.encoded_credentials().unwrap();
+    assert_ne!(first.get_inner(), second.get_inner());
     // SAFETY: both credential views borrow the live context, which owns their buffers.
     unsafe {
         assert_eq!(
@@ -103,31 +104,16 @@ fn static_credentials_copy_input_and_survive_context_replacement() {
             &[1, 0, 0xff]
         );
     }
-    // Retain the dependency as an archive connection does.
-    let snapshot = AeronArchiveContext::new().unwrap();
-    snapshot.inner.copy_dependencies_from(&context.inner);
-    let old_supplier = *unsafe { &*supplier.get_inner() };
+    // No C free call occurs for these read-only views. The state owns their allocations.
+    assert_eq!(state.borrow().allocations.len(), 2);
     drop(state);
     drop(first);
     drop(second);
     drop(supplier);
-    context.set_credentials(b"replacement").unwrap();
     drop(context);
-    let mut old_supplier = old_supplier;
-    // SAFETY: snapshot retains the response after its original context is gone.
-    unsafe {
-        let encoded = aeron_archive_credentials_supplier_encoded_credentials(&raw mut old_supplier);
-        assert_eq!(
-            std::slice::from_raw_parts((*encoded).data.cast::<u8>(), 3),
-            &[1, 0, 0xff]
-        );
-        aeron_archive_credentials_supplier_on_free(&raw mut old_supplier, encoded);
-    }
-    assert!(lifetime.upgrade().is_some());
-    drop(snapshot);
     assert!(
         lifetime.upgrade().is_none(),
-        "the last snapshot releases static credentials"
+        "dropping the context releases unreturned buffers"
     );
 }
 
@@ -160,112 +146,4 @@ fn credentials_supplier_panic_does_not_unwind_through_c() {
     // SAFETY: the context retains the supplier. A zero-length challenge needs no data.
     assert!(unsafe { aeron_archive_credentials_supplier_on_challenge(supplier.get_inner(), &mut challenge).is_null() });
     assert_eq!(calls.get(), 2);
-}
-
-#[test]
-fn static_credentials_challenge_and_free_match_dynamic_supplier_validation() {
-    let mut context = AeronArchiveContext::new().unwrap();
-    for bytes in [b"".as_slice(), &[0, 0xff, 1]] {
-        context.set_credentials(bytes).unwrap();
-        let supplier = context.credentials_supplier();
-        let pointer = supplier.get_inner();
-        // SAFETY: each challenge either has no data or points to the live bytes above.
-        unsafe {
-            let encoded = aeron_archive_credentials_supplier_encoded_credentials(pointer);
-            assert_eq!(
-                std::slice::from_raw_parts((*encoded).data.cast::<u8>(), (*encoded).length as usize),
-                bytes
-            );
-            assert!(aeron_archive_credentials_supplier_on_challenge(pointer, std::ptr::null_mut()).is_null());
-            let mut invalid = aeron_archive_encoded_credentials_t {
-                data: std::ptr::null(),
-                length: 1,
-            };
-            assert!(aeron_archive_credentials_supplier_on_challenge(pointer, &raw mut invalid).is_null());
-            for (data, length) in [
-                (std::ptr::null(), 0),
-                (bytes.as_ptr().cast(), 0),
-                (bytes.as_ptr().cast(), bytes.len() as u32),
-            ] {
-                let mut challenge = aeron_archive_encoded_credentials_t { data, length };
-                let response = aeron_archive_credentials_supplier_on_challenge(pointer, &raw mut challenge);
-                assert!(!response.is_null());
-                assert_eq!((*response).length, 0);
-                aeron_archive_credentials_supplier_on_free(pointer, response);
-            }
-            aeron_archive_credentials_supplier_on_free(pointer, encoded);
-            aeron_archive_credentials_supplier_on_free(pointer, std::ptr::null_mut());
-            let next = aeron_archive_credentials_supplier_encoded_credentials(pointer);
-            assert!(!next.is_null());
-            aeron_archive_credentials_supplier_on_free(pointer, next);
-        }
-    }
-}
-
-#[test]
-fn dynamic_credentials_keep_capacity_and_live_responses_until_free() {
-    struct VariableCredentials(usize);
-    impl AeronArchiveCredentials for VariableCredentials {
-        fn encoded_credentials(&mut self) -> Vec<u8> {
-            self.0 += 1;
-            let mut bytes = Vec::with_capacity(4096);
-            bytes.extend_from_slice(&[self.0 as u8, 0, 0xff]);
-            bytes
-        }
-    }
-    let mut context = AeronArchiveContext::new().unwrap();
-    context
-        .set_credentials_supplier_handler(VariableCredentials(0))
-        .unwrap();
-    let state = context
-        .inner
-        .as_owned()
-        .unwrap()
-        .get_dependency::<Handler<ArchiveCredentialsState<VariableCredentials>>>()
-        .unwrap();
-    let supplier = context.credentials_supplier();
-    let pointer = supplier.get_inner();
-    // SAFETY: the context retains the supplier, and each live response is returned once.
-    unsafe {
-        let first = aeron_archive_credentials_supplier_encoded_credentials(pointer);
-        let second = aeron_archive_credentials_supplier_encoded_credentials(pointer);
-        assert_ne!(first, second);
-        assert_eq!(state.borrow().allocations[0]._data.capacity(), 4096);
-        assert_eq!(*(*first).data.cast::<u8>(), 1);
-        assert_eq!(*(*second).data.cast::<u8>(), 2);
-        aeron_archive_credentials_supplier_on_free(pointer, first);
-        assert_eq!(state.borrow().allocations.len(), 1);
-        let third = aeron_archive_credentials_supplier_encoded_credentials(pointer);
-        assert_ne!(second, third);
-        assert_eq!(*(*second).data.cast::<u8>(), 2);
-        assert_eq!(*(*third).data.cast::<u8>(), 3);
-        aeron_archive_credentials_supplier_on_free(pointer, third);
-        aeron_archive_credentials_supplier_on_free(pointer, second);
-        assert!(state.borrow().allocations.is_empty());
-    }
-}
-
-#[test]
-fn empty_dynamic_responses_have_valid_descriptors() {
-    struct Empty;
-    impl AeronArchiveCredentials for Empty {
-        fn encoded_credentials(&mut self) -> Vec<u8> {
-            Vec::new()
-        }
-    }
-    let mut context = AeronArchiveContext::new().unwrap();
-    context.set_credentials_supplier_handler(Empty).unwrap();
-    let supplier = context.credentials_supplier();
-    let pointer = supplier.get_inner();
-    let call = || {
-        // SAFETY: this returns each response to its retained supplier before the next call.
-        unsafe {
-            let response = aeron_archive_credentials_supplier_encoded_credentials(pointer);
-            assert!(!response.is_null());
-            assert_eq!((*response).length, 0);
-            aeron_archive_credentials_supplier_on_free(pointer, response);
-        }
-    };
-    call();
-    call();
 }

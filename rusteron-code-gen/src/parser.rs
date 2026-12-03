@@ -1,4 +1,4 @@
-use crate::generator::{CBinding, CWrapper, Method, parse_custom_methods, parse_custom_resources};
+use crate::generator::{CBinding, CWrapper, Method, parse_custom_methods};
 use crate::{Arg, ArgProcessing, CHandler};
 use itertools::Itertools;
 use quote::ToTokens;
@@ -130,9 +130,7 @@ pub fn parse_bindings_with_custom(out: &PathBuf, extra_custom_code: &[&str]) -> 
     assert_eq!(Vec::<(String, CWrapper)>::new(), mismatched_types);
 
     let mut custom = parse_custom_methods(crate::CUSTOM_AERON_CODE);
-    let mut resources = parse_custom_resources(crate::CUSTOM_AERON_CODE);
     for code in extra_custom_code {
-        resources.extend(parse_custom_resources(code));
         for (class, methods) in parse_custom_methods(code) {
             custom.entry(class).or_default().extend(methods);
         }
@@ -176,7 +174,6 @@ pub fn parse_bindings_with_custom(out: &PathBuf, extra_custom_code: &[&str]) -> 
     let callback_aliases = std::sync::Arc::new(callback_aliases);
     let native_types = std::sync::Arc::new(crate::NativeTypeMetadata::from_items(&items));
     for wrapper in bindings.wrappers.values_mut() {
-        wrapper.custom_resource = resources.contains(&wrapper.type_name);
         wrapper.native_types = native_types.clone();
         wrapper.unsafe_callback_aliases = callback_aliases.clone();
         if let Some(methods) = custom.get(&wrapper.class_name) {

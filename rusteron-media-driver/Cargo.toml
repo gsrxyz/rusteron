@@ -39,6 +39,7 @@ regex   = { workspace = true, optional = true }
 # compiles the README's build.rs example for a crate building C against the exported headers
 cc          = "1"
 criterion   = { workspace = true }
+fd-lock     = { workspace = true }
 rusteron-code-gen = { workspace = true }
 serial_test = { workspace = true }
 

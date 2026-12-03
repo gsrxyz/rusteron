@@ -639,5 +639,5 @@ fn uri_methods(wrapper: &CWrapper, constants: &[crate::Arg]) -> TokenStream {
             };
             quote! { #setter #duration }
         });
-    quote! { impl<S: ResourceStorage<aeron_uri_string_builder_t>> AeronUriStringBuilder<S> { #(#methods)* } }
+    quote! { impl AeronUriStringBuilder { #(#methods)* } }
 }

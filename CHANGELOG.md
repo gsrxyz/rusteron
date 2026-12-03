@@ -4,114 +4,17 @@ Main changes, newest first, grouped by published crate version. Release-only
 commits, build logs, and changes later reverted or superseded are omitted.
 Early history predating the available release tags is grouped separately.
 
-## 0.3.5
+## Unreleased
 
-- Breaking: client add/remove methods for counter and close handlers now require
-  `unsafe`. Aeron C can leave a stack command queued if the conductor times out.
-  Use conductor invoker mode or configure handlers on the context before start.
-  Add operations retain callback state before the native call, including failures.
-- Handwritten native storage policies replace type-specific layouts in the generator.
-  Archive proxy construction and cleanup now live in the Archive custom code.
-- Shared owners use ordinary Rust initialization. Images and Archive proxies retain
-  parents through the dependency list. Fixed and dynamic Archive credentials use
-  the same supplier code, without a response-descriptor cache.
-- Low-level replication owners no longer reserve 112 bytes for builder inputs.
-  Owned builders retain inputs through ordinary dependencies. Reusable builders
-  still provide allocation-free scoped requests through `with_params`.
-- Generated allocation tests count allocation and reallocation calls on their own
-  thread. Scalar output getters use initialized values without function exceptions.
-- Generated methods select their error type before emitting signatures and bodies.
-  Archive error selection no longer rewrites documentation or generated token text.
-  Async constructors identify parents and clients from native argument types.
-
-- The generator checks String output contracts against native signatures before
-  using uninitialized capacity. Unknown writers keep initialized buffers.
-- The generator uses argument borrowing metadata for scoped parameter inputs.
-  Unknown inputs and retained setters keep their owning-handle requirement.
-- Added `AeronCountersReader::counter_label_uninit` for uninitialized output buffers.
-  `get_counter_label_into` calls it without clearing the String's spare capacity.
-
-- Generated retained callback setters retain the handler's existing Arc.
-  Replacing an Archive error handler uses one Rust allocation instead of two.
-- Persistent subscription contexts copy parent dependencies into one vector.
-  Context copying removes the temporary vector and reserves the destination once.
-
-- Persistent subscription setters retain parent Arcs without allocating another Arc.
-  Replacing a client after the first assignment uses no Rust allocation.
-- Generated constructors borrow Archive contexts until they retain the parent.
-  This removes a temporary Arc clone and drop.
-
-- Header values share one Rust allocation with their owner instead of using two.
-- Handle dependencies retain the parent's existing Arc without allocating another Arc.
-  Typed dependency lookup and shared-to-local dependency copies keep their existing behavior.
-
-- URI builders and owned URI structs share one Rust allocation with their Arc owner.
-  Each constructor uses one Rust allocation instead of two.
-- URI builder String output no longer clears unused capacity.
-  Aeron C formats the output, and Rust validates the prefix through its first NUL.
-
-- Replay and replication parameters keep their native value inside the shared Rust owner.
-- Generated native text getters have String destination methods such as `get_dir_into`.
-  They copy the complete text and reuse the destination's allocation when it fits.
-- URI builder parsing uses stack storage for inputs below 512 bytes.
-  Longer inputs retain the heap fallback. Native parse errors keep their error codes.
-
-- Shared buffer claims keep their native value and Rust owner in one allocation.
-  Native C still performs claim, commit and abort operations.
-- URI builder reinitialization uses the owner's Acquire and Release close-state accessors.
-  This removes two atomic exchanges on x86-64.
-- Replication parameter setters retain text capacity across length changes.
-  Four-field updates within that capacity avoid four Rust allocations.
-- Text URI setters and key removal use stack storage below 512 bytes.
-  Inputs of 512 bytes or more retain the heap fallback.
-
-- Dynamic Archive credential suppliers retain returned vectors without shrinking them.
-  The native free callback releases each response and its credential bytes.
-- Added `new_borrowed` to the four fragment assembler types.
-  The delegate stays borrowed through native cleanup. Handlers larger than zero bytes avoid one Rust allocation.
-
-- Replication parameter builders retain text and the credential descriptor through
-  their owner dependencies. Cloned parameters keep those inputs alive.
-- Added `AeronArchiveReplicationParamsBuilder::with_params` for scoped parameters.
-  Native replication calls accept its borrowed storage without a Rust params owner.
-
-- Removed full-capacity String clearing from Archive error response polls.
-  Native C writes the output, and Rust validates only the initialized prefix.
-- Generated String output uses library scanners for the first NUL.
-
-- Counter key searches skip unused label decoding during the native C scan.
-  Lookup order, type filtering and predicate panic handling stay the same.
-- Added `AeronUri::with_parsed` for scoped parsing without a Rust heap owner.
-  Aeron C parses the URI and frees its parameters on return, error or panic.
-- Added `AeronArchiveReplayParamsBuilder::build_inline` without a Rust heap owner.
-  Native proxy replay and archive start-replay calls accept inline parameters.
-- Added `AeronUriStringBuilderStack` for URI construction without a shared Rust owner.
-  Aeron C still owns and frees the parameter entries.
-- Added `AeronReservedValueSupplierLocalSlot` for replaceable callbacks on one thread.
-  It uses checked local borrows instead of mutexes and atomic reference counts.
-  Callbacks can replace or clear themselves during a native offer.
-- Added `with_image_at_index` and `with_image_by_session_id` on subscriptions.
-  They borrow an image for a closure and release the native reference on return or panic.
-  They avoid allocating an owned Rust image handle for each lookup.
-- Added `try_claim_with` on concurrent and exclusive publications.
-  It fills the native claim in place, commits on return and aborts on panic.
-  It calls the existing Aeron C claim, commit and abort bindings.
-
-- Removed full-capacity clearing and scalar NUL scans from URI and endpoint String output.
-- Boolean and enum URI setters now pass static C strings to Aeron C.
-  Each setter avoids one Rust allocation.
-- Restored Aeron C commit and abort calls for owned buffer claims.
-- The archive proxy lifetime test now uses a 64 KiB IPC term.
-  Its log fits in containers with 128 MiB of shared memory.
-- Removed full-capacity buffer clearing from counter-label reads.
-- Generated callback slots now store closures directly in their `Arc<Mutex<_>>`.
-  This removes the separate `Box` allocation for callbacks with captured data.
-- Added `offer_with_reserved_value_fn` on concurrent and exclusive publications.
-  It borrows a closure for the existing synchronous Aeron C offer call.
-- Added `AeronIoSlice` and `offer_vectored` on concurrent and exclusive publications.
-  Callers can reuse borrowed native vectors without converting them on each offer.
-  Both methods call Aeron C's existing `offerv` bindings.
-- Documented measured wrapper improvements and their limits in `RUSTERON_PERF_FINDINGS.md`.
+- URI boolean, media and control-mode setters use static C strings.
+  They no longer allocate temporary Rust strings before calling Aeron C.
+- Counter key searches skip label decoding. Aeron C still scans the counters,
+  and Rust still catches predicate panics before they reach C.
+- Breaking: client add/remove methods for counter and close handlers require
+  `unsafe`. Aeron C can leave a stack command queued on conductor timeout.
+  Add operations retain callback state before the native call, including errors.
+- The Archive proxy clone test uses a 64 KiB IPC term so its log fits in small
+  shared-memory mounts.
 
 ## 0.3.4
 

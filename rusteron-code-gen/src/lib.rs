@@ -519,52 +519,6 @@ mod tests {
     }
 
     #[test]
-    fn archive_error_types_do_not_rewrite_documentation() {
-        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("bindings/archive.rs");
-        let mut bindings = crate::parse_bindings_with_custom(&path, &[crate::CUSTOM_ARCHIVE_CODE]);
-        let method = bindings
-            .wrappers
-            .get_mut("aeron_archive_t")
-            .unwrap()
-            .methods
-            .iter_mut()
-            .find(|method| method.fn_name == "aeron_archive_poll_for_error_response")
-            .unwrap();
-        method
-            .docs
-            .insert("AeronCError documentation must stay unchanged.".into());
-        let file =
-            syn::parse2::<syn::File>(crate::generate_wrappers(&mut bindings, |t| t.starts_with("aeron_"))).unwrap();
-        let mut checked = 0;
-        for item in file.items {
-            let syn::Item::Impl(item) = item else { continue };
-            for method in item.items {
-                let syn::ImplItem::Fn(method) = method else { continue };
-                if matches!(
-                    method.sig.ident.to_string().as_str(),
-                    "poll_for_error_response" | "poll_for_error_response_into" | "poll_for_error_response_as_string"
-                ) {
-                    assert!(
-                        method
-                            .sig
-                            .output
-                            .to_token_stream()
-                            .to_string()
-                            .contains("AeronArchiveError")
-                    );
-                    assert!(method.attrs.iter().any(|attr| {
-                        attr.to_token_stream()
-                            .to_string()
-                            .contains("AeronCError documentation must stay unchanged.")
-                    }));
-                    checked += 1;
-                }
-            }
-        }
-        assert_eq!(checked, 3);
-    }
-
-    #[test]
     #[cfg(not(target_os = "windows"))]
     fn client_aeron_rs_matches_committed_snapshot() {
         assert_aeron_rs_snapshot_matches(

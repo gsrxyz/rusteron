@@ -21,6 +21,7 @@ regex         = { workspace = true }
 syn           = { workspace = true }
 
 [dev-dependencies]
+fd-lock       = { workspace = true }
 trybuild      = "1.0"
 
 [features]

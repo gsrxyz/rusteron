@@ -47,6 +47,7 @@ tar               = { workspace = true, optional = true }
 walkdir           = { workspace = true }
 
 [dev-dependencies]
+fd-lock     = { workspace = true }
 rusteron-code-gen = { workspace = true }
 rusteron-media-driver = { path = "../rusteron-media-driver", version = "=0.3.4" }
 serial_test = { workspace = true }

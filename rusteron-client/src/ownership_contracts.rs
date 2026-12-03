@@ -332,16 +332,3 @@ fn owned_assembler_does_not_hide_shared_callback_storage() {}
 /// }
 /// ```
 fn exclusive_supplier_offer_accepts_a_local_supplier() {}
-
-/// A borrowed assembler cannot outlive its delegate.
-///
-/// ```compile_fail,E0597
-/// # use rusteron_client::*;
-/// let assembler;
-/// {
-///     let mut callback = |_: &[u8], _: &AeronHeader| {};
-///     assembler = FragmentAssembler::new_borrowed(&mut callback).unwrap();
-/// }
-/// drop(assembler);
-/// ```
-fn borrowed_assembler_retains_its_delegate_borrow() {}

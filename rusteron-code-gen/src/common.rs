@@ -63,73 +63,6 @@ impl<D: std::any::Any + Send + Sync> AcceptDependency<D> for SharedResource {
     }
 }
 
-/// Retain an existing resource allocation without another owner allocation.
-/// # Safety
-/// The returned Arc must retain the same ManagedCResource allocation.
-#[doc(hidden)]
-pub unsafe trait AcceptHandleDependency<T: NativeResource>: ResourcePolicy {
-    fn retain_handle(value: ResourceRef<ManagedCResource<T>>) -> ResourceRef<Self::Erased>;
-}
-unsafe impl<T: NativeResource> AcceptHandleDependency<T> for LocalResource {
-    fn retain_handle(value: ResourceRef<ManagedCResource<T>>) -> ResourceRef<Self::Erased> {
-        value
-    }
-}
-unsafe impl<T: NativeResource> AcceptHandleDependency<T> for SharedResource
-where
-    ManagedCResource<T>: Send + Sync,
-{
-    fn retain_handle(value: ResourceRef<ManagedCResource<T>>) -> ResourceRef<Self::Erased> {
-        value
-    }
-}
-
-/// Retain the allocation already owned by a shared handler.
-/// # Safety
-/// The returned Arc must retain the same Mutex<D> allocation.
-#[doc(hidden)]
-pub unsafe trait AcceptSharedHandler<D: 'static>: ResourcePolicy {
-    fn retain_handler(value: std::sync::Arc<std::sync::Mutex<D>>) -> ResourceRef<Self::Erased>;
-}
-unsafe impl<D: 'static> AcceptSharedHandler<D> for LocalResource {
-    fn retain_handler(value: std::sync::Arc<std::sync::Mutex<D>>) -> ResourceRef<Self::Erased> {
-        value
-    }
-}
-unsafe impl<D: Send + 'static> AcceptSharedHandler<D> for SharedResource {
-    fn retain_handler(value: std::sync::Arc<std::sync::Mutex<D>>) -> ResourceRef<Self::Erased> {
-        value
-    }
-}
-
-fn dependency_resource<T: NativeResource, E: std::any::Any + ?Sized>(
-    value: &ResourceRef<E>,
-    expected: Option<*mut T>,
-) -> Option<ResourceRef<ManagedCResource<T>>> {
-    let type_id = value.as_ref().type_id();
-    if type_id != std::any::TypeId::of::<ManagedCResource<T>>() {
-        if type_id != std::any::TypeId::of::<ResourceRef<ManagedCResource<T>>>() {
-            return None;
-        }
-        // SAFETY: generic dependencies and callback slots can contain an Arc
-        // as their value. Any checked that concrete type before this borrow.
-        let owner = unsafe { &*ResourceRef::as_ptr(value).cast::<ResourceRef<ManagedCResource<T>>>() };
-        return expected
-            .is_none_or(|expected| owner.get() == expected)
-            .then(|| owner.clone());
-    }
-    let pointer = ResourceRef::as_ptr(value).cast::<ManagedCResource<T>>();
-    // SAFETY: Any identified the allocation as ManagedCResource<T>. The Arc
-    // retains it while the pointer is inspected and its ownership is cloned.
-    if expected.is_some_and(|expected| unsafe { (*pointer).get() } != expected) {
-        return None;
-    }
-    let pointer = ResourceRef::into_raw(value.clone()).cast::<ManagedCResource<T>>();
-    // SAFETY: this consumes exactly the strong reference created above. The
-    // checked concrete type preserves the original Arc allocation layout.
-    Some(unsafe { ResourceRef::from_raw(pointer) })
-}
-
 pub trait CopyDependencies<From: ResourcePolicy>: ResourcePolicy {
     fn copy(value: ResourceRef<From::Erased>) -> ResourceRef<Self::Erased>;
 }
@@ -194,65 +127,24 @@ mod resource_sealed {
     pub trait Storage {}
     pub trait Handle {}
     pub trait Pointer {}
-    pub trait ValueStorage {}
 }
 
 /// Pointer access selected by the generator, independently of ownership policy.
 #[doc(hidden)]
 pub trait ResourcePointer<T: NativeResource>: resource_sealed::Pointer + Clone {
-    type Value: ResourceValueStorage<T>;
     fn new(owner: &ManagedCResource<T>) -> Self;
     fn get(&self, owner: &ManagedCResource<T>) -> *mut T;
 }
 
-/// Storage selected for Rust-owned values. Native allocations need no inline space.
-#[doc(hidden)]
-pub trait ResourceValueStorage<T: NativeResource>: resource_sealed::ValueStorage + Default {
-    const INLINE: bool;
-    fn as_mut_ptr(&self) -> *mut T;
-}
-impl resource_sealed::ValueStorage for () {}
-impl<T: NativeResource> ResourceValueStorage<T> for () {
-    const INLINE: bool = false;
-    fn as_mut_ptr(&self) -> *mut T {
-        std::ptr::null_mut()
-    }
-}
-
-#[doc(hidden)]
-pub struct InlineResourceValue<T: NativeResource>(std::cell::UnsafeCell<std::mem::MaybeUninit<T>>);
-impl<T: NativeResource> resource_sealed::ValueStorage for InlineResourceValue<T> {}
-impl<T: NativeResource> Default for InlineResourceValue<T> {
-    fn default() -> Self {
-        Self(std::cell::UnsafeCell::new(std::mem::MaybeUninit::uninit()))
-    }
-}
-impl<T: NativeResource> ResourceValueStorage<T> for InlineResourceValue<T> {
-    const INLINE: bool = true;
-    #[inline(always)]
-    fn as_mut_ptr(&self) -> *mut T {
-        self.0.get().cast()
-    }
-}
-// SAFETY: a shared native policy permits final cleanup on any thread.
-unsafe impl<T: NativeResource<Policy = SharedResource>> Send for InlineResourceValue<T> {}
-// SAFETY: native access follows the shared wrapper's synchronization rules.
-unsafe impl<T: NativeResource<Policy = SharedResource>> Sync for InlineResourceValue<T> {}
-
 /// Native operations can invalidate this allocation, so read shared state.
 #[doc(hidden)]
-pub struct ReloadPointer<V = ()>(std::marker::PhantomData<V>);
-impl<V> Clone for ReloadPointer<V> {
-    fn clone(&self) -> Self {
-        Self(std::marker::PhantomData)
-    }
-}
-impl<V> resource_sealed::Pointer for ReloadPointer<V> {}
-impl<T: NativeResource, V: ResourceValueStorage<T>> ResourcePointer<T> for ReloadPointer<V> {
-    type Value = V;
+#[derive(Clone)]
+pub struct ReloadPointer;
+impl resource_sealed::Pointer for ReloadPointer {}
+impl<T: NativeResource> ResourcePointer<T> for ReloadPointer {
     #[inline]
     fn new(_: &ManagedCResource<T>) -> Self {
-        Self(std::marker::PhantomData)
+        Self
     }
     #[inline(always)]
     fn get(&self, owner: &ManagedCResource<T>) -> *mut T {
@@ -260,24 +152,20 @@ impl<T: NativeResource, V: ResourceValueStorage<T>> ResourcePointer<T> for Reloa
     }
 }
 
-/// Rust keeps the value's allocation alive until the last owner drops.
+/// Rust owns the boxed value until the last owner drops; its address is stable.
 #[doc(hidden)]
-pub struct CachedPointer<T, V = ()>(std::ptr::NonNull<T>, std::marker::PhantomData<V>);
-impl<T, V> Clone for CachedPointer<T, V> {
+pub struct CachedPointer<T>(std::ptr::NonNull<T>);
+impl<T> Clone for CachedPointer<T> {
     #[inline]
     fn clone(&self) -> Self {
-        Self(self.0, std::marker::PhantomData)
+        Self(self.0)
     }
 }
-impl<T, V> resource_sealed::Pointer for CachedPointer<T, V> {}
-impl<T: NativeResource, V: ResourceValueStorage<T>> ResourcePointer<T> for CachedPointer<T, V> {
-    type Value = V;
+impl<T> resource_sealed::Pointer for CachedPointer<T> {}
+impl<T: NativeResource> ResourcePointer<T> for CachedPointer<T> {
     #[inline]
     fn new(owner: &ManagedCResource<T>) -> Self {
-        Self(
-            std::ptr::NonNull::new(owner.get()).expect("cached value requires a native allocation"),
-            std::marker::PhantomData,
-        )
+        Self(std::ptr::NonNull::new(owner.get()).expect("cached value requires a native allocation"))
     }
     #[inline(always)]
     fn get(&self, _: &ManagedCResource<T>) -> *mut T {
@@ -318,7 +206,7 @@ pub(crate) trait ResourceStorageExt<T: NativeResource>: ResourceStorage<T> {
 
     fn add_handle_dependency<H: ResourceHandleExt>(&self, handle: &H)
     where
-        T::Policy: AcceptHandleDependency<H::Native>,
+        T::Policy: AcceptDependency<ResourceRef<ManagedCResource<H::Native>>>,
     {
         if let Some(owner) = self.as_owned() {
             owner.add_handle_dependency(handle);
@@ -333,8 +221,9 @@ pub(crate) trait ResourceStorageExt<T: NativeResource>: ResourceStorage<T> {
         let owner = self.as_owned()?;
         let dependencies = owner.dependencies.lock().unwrap_or_else(|e| e.into_inner());
         dependencies.iter().find_map(|dependency| {
-            dependency_resource(&dependency.value, Some(pointer))
-                .map(|resource| H::from_owned(CResource::new(resource)))
+            let resource = T::Policy::as_any(dependency.value.as_ref())
+                .downcast_ref::<ResourceRef<ManagedCResource<H::Native>>>()?;
+            (resource.get() == pointer).then(|| H::from_owned(CResource::new(resource.clone())))
         })
     }
 
@@ -361,7 +250,6 @@ pub(crate) trait ResourceStorageExt<T: NativeResource>: ResourceStorage<T> {
                 .extend(dependencies.into_iter().map(|dep| ResourceDependency {
                     callback: dep.callback,
                     in_use: dep.in_use,
-                    clone_owner: dep.clone_owner,
                     value: <T::Policy as CopyDependencies<U::Policy>>::copy(dep.value),
                 }));
         }
@@ -431,29 +319,13 @@ impl<T: NativeResource> CResource<T> {
     #[inline]
     #[allow(dead_code)]
     pub(crate) fn owned_value(value: T) -> Self {
-        Self::owned_value_with_cleanup(value, None)
-    }
-    /// Native cleanup must leave the struct allocated. For inline storage, it must
-    /// succeed without unwinding or retaining the struct pointer.
-    #[inline]
-    #[allow(dead_code)]
-    pub(crate) fn owned_value_with_cleanup(value: T, cleanup: Option<CleanupBox<T>>) -> Self {
-        if <<T::Pointer as ResourcePointer<T>>::Value as ResourceValueStorage<T>>::INLINE {
-            let owner = ResourceRef::new(ManagedCResource::<T>::with_pointer(std::ptr::null_mut(), cleanup, true));
-            let pointer = owner.inline_value.as_mut_ptr();
-            // SAFETY: this allocation has its final address and is not yet shared.
-            // Initialize the value before publishing its pointer to the owner.
-            unsafe { pointer.write(value) };
-            owner.set_resource(pointer);
-            return Self::new(owner);
-        }
         let resource = ManagedCResource::new(
             move |ptr| {
                 // SAFETY: initialise supplies a writable output pointer.
                 unsafe { *ptr = Box::into_raw(Box::new(value)) };
                 0
             },
-            cleanup,
+            None,
             true,
         )
         .unwrap_or_else(|_| unreachable!("Box allocation returned null"));
@@ -746,39 +618,11 @@ pub struct ManagedCResource<T: NativeResource> {
     frozen: std::sync::atomic::AtomicBool,
     operation: std::sync::atomic::AtomicBool,
     started: std::sync::atomic::AtomicBool,
-    // Initialized inline values stay inside this owner's Arc. Wrappers borrow
-    // or clone the owner and never extract ManagedCResource from that Arc.
-    inline_value: <T::Pointer as ResourcePointer<T>>::Value,
-}
-
-type CloneResourceOwner = unsafe fn(*const (), std::any::TypeId, *mut ()) -> bool;
-
-// SAFETY: allocation must belong to Arc<ManagedCResource<T>>. The caller supplies
-// writable output storage for the requested type. A mismatch leaves it untouched.
-unsafe fn clone_dependency_owner<T: NativeResource>(
-    allocation: *const (),
-    requested: std::any::TypeId,
-    destination: *mut (),
-) -> bool {
-    if requested != std::any::TypeId::of::<ResourceRef<ManagedCResource<T>>>() {
-        return false;
-    }
-    let pointer = allocation.cast::<ManagedCResource<T>>();
-    // SAFETY: the dependency retains this allocation. The checked output type is
-    // exactly Arc<ManagedCResource<T>>, and from_raw consumes the added reference.
-    unsafe {
-        ResourceRef::increment_strong_count(pointer);
-        destination
-            .cast::<ResourceRef<ManagedCResource<T>>>()
-            .write(ResourceRef::from_raw(pointer));
-    }
-    true
 }
 
 struct ResourceDependency<E: ?Sized> {
     callback: Option<&'static str>,
     in_use: Option<fn(&dyn std::any::Any) -> bool>,
-    clone_owner: Option<CloneResourceOwner>,
     value: ResourceRef<E>,
 }
 impl<E: ?Sized> Clone for ResourceDependency<E> {
@@ -786,7 +630,6 @@ impl<E: ?Sized> Clone for ResourceDependency<E> {
         Self {
             callback: self.callback,
             in_use: self.in_use,
-            clone_owner: self.clone_owner,
             value: self.value.clone(),
         }
     }
@@ -809,23 +652,19 @@ impl<T: NativeResource> ManagedCResource<T> {
         cleanup_struct: bool,
     ) -> Result<Self, AeronCError> {
         let resource = Self::initialise(init)?;
-        Ok(Self::with_pointer(resource, cleanup, cleanup_struct))
-    }
-
-    fn with_pointer(resource: *mut T, cleanup: Option<CleanupBox<T>>, cleanup_struct: bool) -> Self {
-        Self {
+        let manual_close_required = cleanup.is_none() && !cleanup_struct;
+        Ok(Self {
             resource: std::sync::atomic::AtomicPtr::new(resource),
-            manual_close_required: cleanup.is_none() && !cleanup_struct,
             cleanup: std::sync::Mutex::new(cleanup),
             cleanup_struct,
+            manual_close_required,
             close_already_called: std::sync::atomic::AtomicBool::new(false),
             resource_released: std::sync::atomic::AtomicBool::new(false),
             dependencies: std::sync::Mutex::new(Vec::new()),
             frozen: std::sync::atomic::AtomicBool::new(false),
             operation: std::sync::atomic::AtomicBool::new(false),
             started: std::sync::atomic::AtomicBool::new(false),
-            inline_value: Default::default(),
-        }
+        })
     }
 
     pub(crate) fn initialise(init: impl FnOnce(*mut *mut T) -> i32) -> Result<*mut T, AeronCError> {
@@ -888,7 +727,6 @@ impl<T: NativeResource> ManagedCResource<T> {
             .push(ResourceDependency {
                 callback: None,
                 in_use: None,
-                clone_owner: None,
                 value: <T::Policy as AcceptDependency<D>>::retain(dep),
             });
     }
@@ -900,62 +738,6 @@ impl<T: NativeResource> ManagedCResource<T> {
         T::Policy: AcceptDependency<D>,
     {
         self.replace_callback_dependency_checked(key, callback, None);
-    }
-
-    fn shared_handler_dependency<D: 'static>(
-        key: Option<&'static str>,
-        handler: SharedHandler<D>,
-    ) -> ResourceDependency<<T::Policy as ResourcePolicy>::Erased>
-    where
-        T::Policy: AcceptSharedHandler<D>,
-    {
-        fn in_use<D: 'static>(value: &dyn std::any::Any) -> bool {
-            SharedCallback::is_in_use(value.downcast_ref::<std::sync::Mutex<D>>().unwrap())
-        }
-        unsafe fn clone_handler<D: 'static>(value: *const (), kind: std::any::TypeId, output: *mut ()) -> bool {
-            if kind != std::any::TypeId::of::<SharedHandler<D>>() {
-                return false;
-            }
-            let pointer = value.cast::<std::sync::Mutex<D>>();
-            // SAFETY: AcceptSharedHandler preserves this allocation. The caller
-            // retains its erased Arc while this adapter creates one typed clone.
-            unsafe {
-                ResourceRef::increment_strong_count(pointer);
-                output.cast::<SharedHandler<D>>().write(Handler {
-                    inner: ResourceRef::from_raw(pointer),
-                });
-            }
-            true
-        }
-        ResourceDependency {
-            callback: key,
-            in_use: Some(in_use::<D>),
-            clone_owner: Some(clone_handler::<D>),
-            value: <T::Policy as AcceptSharedHandler<D>>::retain_handler(handler.inner),
-        }
-    }
-
-    pub(crate) fn add_shared_handler_dependency<D: 'static>(&self, handler: SharedHandler<D>)
-    where
-        T::Policy: AcceptSharedHandler<D>,
-    {
-        self.dependencies
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(Self::shared_handler_dependency(None, handler));
-    }
-
-    pub(crate) fn replace_shared_handler_dependency<D: 'static>(
-        &self,
-        key: &'static str,
-        handler: Option<SharedHandler<D>>,
-    ) where
-        T::Policy: AcceptSharedHandler<D>,
-    {
-        self.replace_dependency(
-            key,
-            handler.map(|handler| Self::shared_handler_dependency(Some(key), handler)),
-        );
     }
 
     pub(crate) fn replace_handler_dependency<D: 'static, P: CallbackPolicy>(
@@ -983,35 +765,8 @@ impl<T: NativeResource> ManagedCResource<T> {
         let replacement = callback.map(|callback| ResourceDependency {
             callback: Some(key),
             in_use,
-            clone_owner: None,
             value: <T::Policy as AcceptDependency<D>>::retain(callback),
         });
-        self.replace_dependency(key, replacement);
-    }
-
-    pub(crate) fn replace_resource_dependency<U: NativeResource>(
-        &self,
-        key: &'static str,
-        resource: ResourceRef<ManagedCResource<U>>,
-    ) where
-        T::Policy: AcceptHandleDependency<U>,
-    {
-        self.replace_dependency(
-            key,
-            Some(ResourceDependency {
-                callback: Some(key),
-                in_use: None,
-                clone_owner: Some(clone_dependency_owner::<U>),
-                value: <T::Policy as AcceptHandleDependency<U>>::retain_handle(resource),
-            }),
-        );
-    }
-
-    fn replace_dependency(
-        &self,
-        key: &'static str,
-        replacement: Option<ResourceDependency<<T::Policy as ResourcePolicy>::Erased>>,
-    ) {
         let previous = {
             let mut dependencies = self.dependencies.lock().unwrap_or_else(|e| e.into_inner());
             match (
@@ -1037,74 +792,23 @@ impl<T: NativeResource> ManagedCResource<T> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .find_map(|dep| {
-                if let Some(value) = T::Policy::as_any(dep.value.as_ref()).downcast_ref::<V>() {
-                    return Some(value.clone());
-                }
-                let clone_owner = dep.clone_owner?;
-                let mut value = std::mem::MaybeUninit::<V>::uninit();
-                // SAFETY: this adapter was registered for the dependency's concrete
-                // owner type. It checks V's TypeId before writing this output slot.
-                let copied = unsafe {
-                    clone_owner(
-                        ResourceRef::as_ptr(&dep.value).cast(),
-                        std::any::TypeId::of::<V>(),
-                        value.as_mut_ptr().cast(),
-                    )
-                };
-                copied.then(|| unsafe { value.assume_init() })
-            })
+            .find_map(|dep| T::Policy::as_any(dep.value.as_ref()).downcast_ref::<V>().cloned())
     }
 
     /// Retain the owner's storage, not its public wrapper. A local context can
     /// back a shared client without making its configuration API concurrent.
     pub(crate) fn add_handle_dependency<H: ResourceHandleExt>(&self, handle: &H)
     where
-        T::Policy: AcceptHandleDependency<H::Native>,
+        T::Policy: AcceptDependency<ResourceRef<ManagedCResource<H::Native>>>,
     {
         if let Some(owner) = handle.resource().as_owned() {
-            self.dependencies
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(ResourceDependency {
-                    callback: None,
-                    in_use: None,
-                    clone_owner: Some(clone_dependency_owner::<H::Native>),
-                    value: <T::Policy as AcceptHandleDependency<H::Native>>::retain_handle(owner.clone()),
-                });
+            self.add_dependency(owner.clone());
         }
     }
 
     pub(crate) fn get_handle_dependency<H: OwnedResourceHandle>(&self) -> Option<H> {
-        self.dependencies
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .find_map(|dependency| dependency_resource(&dependency.value, None))
+        self.get_dependency::<ResourceRef<ManagedCResource<H::Native>>>()
             .map(|owner| H::from_owned(CResource::new(owner)))
-    }
-
-    pub(crate) fn retain_parent_with_dependencies<U: NativeResource>(
-        &mut self,
-        parent: &ResourceRef<ManagedCResource<U>>,
-    ) where
-        T::Policy: AcceptHandleDependency<U> + CopyDependencies<U::Policy>,
-    {
-        let source = parent.dependencies.lock().unwrap_or_else(|e| e.into_inner());
-        let target = self.dependencies.get_mut().unwrap_or_else(|e| e.into_inner());
-        target.reserve(source.len() + 1);
-        target.push(ResourceDependency {
-            callback: None,
-            in_use: None,
-            clone_owner: Some(clone_dependency_owner::<U>),
-            value: <T::Policy as AcceptHandleDependency<U>>::retain_handle(parent.clone()),
-        });
-        target.extend(source.iter().cloned().map(|dep| ResourceDependency {
-            callback: dep.callback,
-            in_use: dep.in_use,
-            clone_owner: dep.clone_owner,
-            value: <T::Policy as CopyDependencies<U::Policy>>::copy(dep.value),
-        }));
     }
 
     pub(crate) fn copy_dependencies_from<U: NativeResource>(&self, other: &ManagedCResource<U>)
@@ -1119,7 +823,6 @@ impl<T: NativeResource> ManagedCResource<T> {
             .extend(copies.into_iter().map(|dep| ResourceDependency {
                 callback: dep.callback,
                 in_use: dep.in_use,
-                clone_owner: dep.clone_owner,
                 value: <T::Policy as CopyDependencies<U::Policy>>::copy(dep.value),
             }));
     }
@@ -1191,13 +894,6 @@ impl<T: NativeResource> ManagedCResource<T> {
         }
         if let Some(cleanup) = stored.as_mut() {
             let mut resource = self.get();
-            if <<T::Pointer as ResourcePointer<T>>::Value as ResourceValueStorage<T>>::INLINE
-                && resource == self.inline_value.as_mut_ptr()
-            {
-                // Drop's exclusive borrow supersedes the construction-time pointer.
-                // Native cleanup must use a pointer derived from the current borrow.
-                resource = self.inline_value.as_mut_ptr();
-            }
             if !resource.is_null() {
                 let result = cleanup(&mut resource);
                 if result < 0 {
@@ -1300,14 +996,7 @@ impl<T: NativeResource> Drop for ManagedCResource<T> {
         if self.cleanup_struct && !self.get().is_null() {
             // SAFETY: this allocation belongs to Rust and is released once, on the last owner.
             unsafe {
-                if <<T::Pointer as ResourcePointer<T>>::Value as ResourceValueStorage<T>>::INLINE
-                    && self.get() == self.inline_value.as_mut_ptr()
-                {
-                    // Drop's exclusive borrow supersedes the pointer saved during construction.
-                    std::ptr::drop_in_place(self.inline_value.as_mut_ptr());
-                } else {
-                    drop(Box::from_raw(self.get()));
-                }
+                drop(Box::from_raw(self.get()));
             }
             self.set_resource(std::ptr::null_mut());
         }
@@ -2018,8 +1707,6 @@ pub enum Media {
 }
 
 impl Media {
-    /// The native URI value without an allocation.
-    #[inline]
     pub const fn as_c_str(&self) -> &'static std::ffi::CStr {
         match self {
             Media::Ipc => c"ipc",
@@ -2046,8 +1733,6 @@ pub enum ControlMode {
 }
 
 impl ControlMode {
-    /// The native URI value without an allocation.
-    #[inline]
     pub const fn as_c_str(&self) -> &'static std::ffi::CStr {
         match self {
             ControlMode::Manual => c"manual",
@@ -2070,6 +1755,10 @@ impl ControlMode {
 pub(crate) mod test_alloc {
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
+    use std::env;
+    use std::fs::OpenOptions;
+    #[allow(unused_imports)]
+    use std::os::unix::fs::OpenOptionsExt;
     use std::sync::atomic::{AtomicIsize, Ordering};
 
     thread_local! {
@@ -2088,11 +1777,6 @@ pub(crate) mod test_alloc {
     /// Count allocations and reallocations on this thread, including temporary
     /// allocations freed before the callback returns. Other test threads do not count.
     pub fn assert_no_heap_allocation(callback: impl FnOnce()) {
-        assert_heap_allocations(0, callback);
-    }
-
-    /// Assert the exact number of allocation and reallocation calls on this thread.
-    pub fn assert_heap_allocations(expected: usize, callback: impl FnOnce()) {
         struct Restore(bool);
         impl Drop for Restore {
             fn drop(&mut self) {
@@ -2105,8 +1789,8 @@ pub(crate) mod test_alloc {
         drop(restore);
         assert_eq!(
             ALLOCATION_EVENTS.with(Cell::get) - before,
-            expected,
-            "unexpected heap allocation count"
+            0,
+            "unexpected heap allocation"
         );
     }
 
@@ -2114,24 +1798,6 @@ pub(crate) mod test_alloc {
     #[should_panic(expected = "unexpected heap allocation")]
     fn event_counter_detects_an_allocation_freed_inside_the_callback() {
         assert_no_heap_allocation(|| drop(std::hint::black_box(Box::new(42_u64))));
-    }
-
-    #[test]
-    fn event_counter_counts_allocations_and_reallocations_before_free() {
-        assert_heap_allocations(2, || {
-            let mut bytes = Vec::<u8>::with_capacity(1);
-            bytes.reserve_exact(16);
-            drop(std::hint::black_box(bytes));
-        });
-    }
-
-    #[test]
-    #[should_panic(expected = "unexpected heap allocation count")]
-    fn event_counter_rejects_one_extra_temporary_allocation() {
-        assert_heap_allocations(1, || {
-            drop(std::hint::black_box(Box::new(1_u64)));
-            drop(std::hint::black_box(Box::new(2_u64)));
-        });
     }
 
     /// A global allocator that tracks the net allocation count.
@@ -2179,62 +1845,62 @@ pub(crate) mod test_alloc {
     pub fn current_allocs() -> isize {
         GLOBAL.current()
     }
-}
 
-// Generated native text getters use this helper. The source can point into destination.
-#[allow(dead_code)]
-#[inline]
-unsafe fn copy_native_text(source: *const std::os::raw::c_char, destination: &mut String) {
-    let length = if source.is_null() {
-        0
-    } else {
-        // SAFETY: the getter supplies readable NUL-terminated text during the copy.
-        unsafe { std::ffi::CStr::from_ptr(source) }.to_str().unwrap_or("").len()
-    };
-    if length == 0 {
-        destination.clear();
-        return;
-    }
-    let offset = source.addr().wrapping_sub(destination.as_ptr().addr());
-    let overlaps = offset < destination.capacity();
-    // SAFETY: the String stays empty until the validated bytes have been copied.
-    // An overlapping source fits the current capacity, so reserve cannot move it.
-    let bytes = unsafe { destination.as_mut_vec() };
-    bytes.clear();
-    bytes.reserve(length);
-    let output = bytes.as_mut_ptr();
-    // SAFETY: both buffers hold length initialized bytes. Derive overlapping reads
-    // from the current mutable borrow. copy permits overlap and preserves UTF-8.
-    unsafe {
-        let source = if overlaps { output.add(offset) } else { source.cast() };
-        std::ptr::copy(source, output, length);
-        bytes.set_len(length);
-    }
-}
+    /// Asserts that no allocations occur within the provided closure.
+    /// A file lock serializes access across threads and tests.
+    pub fn assert_no_allocation<F: FnOnce()>(f: F) {
+        let tmp = env::temp_dir().join("rusteron_allocation.lck");
 
-#[cfg(test)]
-mod native_text_tests {
-    use super::copy_native_text;
+        #[cfg(unix)]
+        let file = {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .mode(0o600)
+                .open(&tmp)
+                .expect("Failed to open allocation lock file")
+        };
+        #[cfg(not(unix))]
+        let file = {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .open(&tmp)
+                .expect("Failed to open allocation lock file")
+        };
 
-    #[test]
-    fn copies_overlapping_native_text_and_clears_null_or_invalid_text() {
-        for offset in [0, 2] {
-            let mut text = String::from("abcdefgh\0");
-            let pointer = text.as_ptr();
-            // SAFETY: the source is initialized through its NUL and stays allocated.
-            unsafe { copy_native_text(pointer.add(offset).cast(), &mut text) };
-            assert_eq!(text, if offset == 0 { "abcdefgh" } else { "cdefgh" });
-            assert_eq!(text.as_ptr(), pointer);
+        let mut lock = fd_lock::RwLock::new(file);
+        let lock = lock.write().expect("Failed to acquire file lock");
+
+        // Background threads from earlier #[serial] tests (driver/conductor shutdown,
+        // captured log buffers) can allocate or free during our window and produce
+        // spurious deltas. Take the baseline only once the global count is stable.
+        let mut before = current_allocs();
+        let settle_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let now = current_allocs();
+            if now == before || std::time::Instant::now() > settle_deadline {
+                before = now;
+                break;
+            }
+            before = now;
         }
-        let mut text = String::from("stale");
-        // SAFETY: null produces empty text; invalid UTF-8 is still NUL terminated.
-        unsafe {
-            copy_native_text(std::ptr::null(), &mut text);
-            assert!(text.is_empty());
-            copy_native_text(c"invalid".as_ptr(), &mut text);
-            copy_native_text(c"\xff".as_ptr(), &mut text);
-        }
-        assert!(text.is_empty());
+
+        f();
+        let after = current_allocs();
+        let diff = (after - before).abs();
+        assert!(
+            diff < 50,
+            "Expected no allocation leak, but alloc count changed from {} to {} (diff {})",
+            before,
+            after,
+            diff
+        );
+
+        drop(lock)
     }
 }
 
@@ -2510,12 +2176,12 @@ mod callback_slot_tests {
 
     #[test]
     fn callback_slot_supports_mutable_callbacks() {
-        let delegate: CallbackSlot<Mutex<dyn FnMut(u32) -> u32 + Send>> = CallbackSlot::new();
+        let delegate: CallbackSlot<Mutex<Box<dyn FnMut(u32) -> u32 + Send>>> = CallbackSlot::new();
         let mut total = 0;
-        delegate.set(Arc::new(Mutex::new(move |value| {
+        delegate.set(Arc::new(Mutex::new(Box::new(move |value| {
             total += value;
             total
-        })));
+        }))));
         assert_eq!(delegate.with(|callback| callback.lock().unwrap()(2)), Some(2));
         assert_eq!(delegate.with(|callback| callback.lock().unwrap()(3)), Some(5));
     }
@@ -2940,7 +2606,6 @@ mod typed_storage_tests {
     #[test]
     fn cached_value_keeps_one_allocation_alive_across_moves_and_clones() {
         struct Value(u8);
-        // SAFETY: Rust owns this test value, and its fields permit cleanup on any thread.
         unsafe impl NativeResource for Value {
             type Policy = LocalResource;
             type Pointer = CachedPointer<Self>;
@@ -2982,419 +2647,5 @@ mod typed_storage_tests {
         assert_eq!(moved.as_ref().get(), ptr);
         unsafe { *ptr = 32 };
         assert_eq!(unsafe { *moved.as_ref().get() }, 32);
-    }
-}
-
-#[cfg(test)]
-mod coallocated_storage_tests {
-    use super::*;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
-
-    #[repr(align(64))]
-    struct Value {
-        drops: Arc<AtomicUsize>,
-        number: usize,
-    }
-    // SAFETY: Rust owns this test value, and its fields permit cleanup on any thread.
-    unsafe impl NativeResource for Value {
-        type Policy = SharedResource;
-        type Pointer = CachedPointer<Self, InlineResourceValue<Self>>;
-    }
-    impl Drop for Value {
-        fn drop(&mut self) {
-            self.drops.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    #[test]
-    fn value_stays_inside_its_owner_through_moves_clones_and_thread_drop() {
-        let drops = Arc::new(AtomicUsize::new(0));
-        let value = CResource::owned_value(Value {
-            drops: drops.clone(),
-            number: 7,
-        });
-        let pointer = value.get();
-        let start = Arc::as_ptr(&value.0) as usize;
-        assert!((pointer as usize) >= start);
-        assert!(
-            (pointer as usize) + std::mem::size_of::<Value>() <= start + std::mem::size_of::<ManagedCResource<Value>>()
-        );
-        assert_eq!(pointer as usize % std::mem::align_of::<Value>(), 0);
-        let copy = Box::new(value.clone());
-        drop(value);
-        assert_eq!(copy.get(), pointer);
-        // SAFETY: no other reference accesses the inline value during this write.
-        unsafe { (*pointer).number = 42 };
-        assert_eq!(unsafe { (*copy.get()).number }, 42);
-        let owner = copy.0.clone();
-        drop(copy);
-        assert_eq!(drops.load(Ordering::Relaxed), 0);
-        std::thread::spawn(move || drop(owner)).join().unwrap();
-        assert_eq!(drops.load(Ordering::Relaxed), 1);
-    }
-
-    struct Empty;
-    // SAFETY: Rust owns this local test value and no native call can replace it.
-    unsafe impl NativeResource for Empty {
-        type Policy = LocalResource;
-        type Pointer = CachedPointer<Self, InlineResourceValue<Self>>;
-    }
-    thread_local! { static EMPTY_DROPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
-    impl Drop for Empty {
-        fn drop(&mut self) {
-            EMPTY_DROPS.set(EMPTY_DROPS.get() + 1);
-        }
-    }
-
-    struct ReloadedValue(std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>);
-    // SAFETY: this test owns the inline value and permits pointer invalidation.
-    unsafe impl NativeResource for ReloadedValue {
-        type Policy = LocalResource;
-        type Pointer = ReloadPointer<InlineResourceValue<Self>>;
-    }
-    impl Drop for ReloadedValue {
-        fn drop(&mut self) {
-            self.0.borrow_mut().push("native");
-        }
-    }
-
-    #[test]
-    fn reloaded_inline_clones_observe_owner_state() {
-        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-        let value = CResource::owned_value(ReloadedValue(events.clone()));
-        let pointer = value.get();
-        let copy = Box::new(value.clone());
-        value.0.set_resource(std::ptr::null_mut());
-        assert!(value.get().is_null());
-        assert!(copy.get().is_null());
-        value.0.set_resource(pointer);
-        drop(value);
-        assert!(events.borrow().is_empty());
-        assert_eq!(copy.get(), pointer);
-        drop(copy);
-        assert_eq!(&*events.borrow(), &["native"]);
-    }
-
-    #[test]
-    fn inline_cleanup_runs_before_value_drop_and_only_once() {
-        for explicit_close in [false, true] {
-            let drops = Arc::new(AtomicUsize::new(0));
-            let cleanups = Arc::new(AtomicUsize::new(0));
-            let called = cleanups.clone();
-            let resource = CResource::owned_value_with_cleanup(
-                Value {
-                    drops: drops.clone(),
-                    number: 17,
-                },
-                Some(Box::new(move |pointer| {
-                    // SAFETY: cleanup borrows the initialized value before its final drop.
-                    let value = unsafe { &mut **pointer };
-                    assert_eq!(value.number, 17);
-                    assert_eq!(value.drops.load(Ordering::Relaxed), 0);
-                    value.number = 31;
-                    called.fetch_add(1, Ordering::Relaxed);
-                    0
-                })),
-            );
-            let pointer = resource.get();
-            let remaining = Box::new(resource.clone());
-            drop(resource);
-            assert_eq!(remaining.get(), pointer);
-            assert_eq!(cleanups.load(Ordering::Relaxed), 0);
-            if explicit_close {
-                assert!(remaining.close_resource().is_ok());
-                assert_eq!(cleanups.load(Ordering::Relaxed), 1);
-                assert_eq!(drops.load(Ordering::Relaxed), 0);
-            }
-            drop(remaining);
-            assert_eq!(cleanups.load(Ordering::Relaxed), 1);
-            assert_eq!(drops.load(Ordering::Relaxed), 1);
-        }
-    }
-
-    #[test]
-    fn zero_sized_values_drop_once_and_native_handles_reserve_no_inline_bytes() {
-        EMPTY_DROPS.set(0);
-        let value = CResource::owned_value(Empty);
-        assert!(!value.get().is_null());
-        let copy = value.clone();
-        drop(value);
-        assert_eq!(EMPTY_DROPS.get(), 0);
-        drop(copy);
-        assert_eq!(EMPTY_DROPS.get(), 1);
-        assert_eq!(std::mem::size_of::<<ReloadPointer as ResourcePointer<i32>>::Value>(), 0);
-    }
-}
-
-#[cfg(test)]
-mod direct_dependency_tests {
-    use super::*;
-    use std::sync::Arc;
-
-    #[test]
-    fn shared_handler_dependencies_preserve_identity_and_release_after_unlock() {
-        struct State {
-            target: std::sync::Weak<ManagedCResource<u8>>,
-            drops: std::rc::Rc<std::cell::Cell<usize>>,
-        }
-        impl Drop for State {
-            fn drop(&mut self) {
-                if let Some(target) = self.target.upgrade() {
-                    assert!(target.dependencies.try_lock().is_ok());
-                }
-                self.drops.set(self.drops.get() + 1);
-            }
-        }
-        let target = Arc::new(ManagedCResource::<u8>::with_pointer(std::ptr::null_mut(), None, false));
-        let storage = CResource::new(target.clone());
-        let drops = std::rc::Rc::new(std::cell::Cell::new(0));
-        for index in 0..3 {
-            let handler = SharedHandler::new_shared(State {
-                target: Arc::downgrade(&target),
-                drops: drops.clone(),
-            });
-            target.replace_shared_handler_dependency("handler", Some(handler.clone()));
-            let copy = target.get_dependency::<SharedHandler<State>>().unwrap();
-            assert!(Arc::ptr_eq(&copy.inner, &handler.inner));
-            assert!(target.get_dependency::<SharedHandler<usize>>().is_none());
-            assert_eq!(target.dependency_len(), 1);
-            let guard = copy.lock();
-            assert!(storage.check_callback_replacement("handler").is_err());
-            drop(guard);
-            assert!(storage.check_callback_replacement("handler").is_ok());
-            drop(copy);
-            drop(handler);
-            assert_eq!(drops.get(), index);
-        }
-        target.replace_shared_handler_dependency::<State>("handler", None);
-        assert_eq!(drops.get(), 3);
-        assert_eq!(target.dependency_len(), 0);
-    }
-
-    #[test]
-    fn a_fresh_owner_retains_its_parent_and_the_callback_snapshot() {
-        let parent = Arc::new(ManagedCResource::<u8>::with_pointer(std::ptr::null_mut(), None, false));
-        let capture = std::rc::Rc::new(());
-        let weak = std::rc::Rc::downgrade(&capture);
-        let handler = SharedHandler::new_shared(capture);
-        let handler_pointer = Arc::as_ptr(&handler.inner);
-        parent.replace_shared_handler_dependency("handler", Some(handler));
-        let mut target = ManagedCResource::<i32>::with_pointer(std::ptr::null_mut(), None, false);
-        target.retain_parent_with_dependencies(&parent);
-        assert_eq!(target.dependency_len(), 2);
-        let retained = target.get_dependency::<ResourceRef<ManagedCResource<u8>>>().unwrap();
-        assert!(Arc::ptr_eq(&retained, &parent));
-        drop(retained);
-        parent.replace_shared_handler_dependency::<std::rc::Rc<()>>("handler", None);
-        let snapshot = target.get_dependency::<SharedHandler<std::rc::Rc<()>>>().unwrap();
-        assert_eq!(Arc::as_ptr(&snapshot.inner), handler_pointer);
-        let storage = CResource::new(Arc::new(target));
-        let guard = snapshot.lock();
-        assert!(storage.check_callback_replacement("handler").is_err());
-        drop(guard);
-        drop(snapshot);
-        drop(parent);
-        assert!(weak.upgrade().is_some());
-        drop(storage);
-        assert!(weak.upgrade().is_none());
-    }
-
-    #[test]
-    fn shared_owners_can_release_retained_handlers_on_another_thread() {
-        struct SharedValue;
-        // SAFETY: this test owner has no native state or local dependencies.
-        unsafe impl NativeResource for SharedValue {
-            type Policy = SharedResource;
-            type Pointer = ReloadPointer;
-        }
-        let target = ManagedCResource::<SharedValue>::with_pointer(std::ptr::null_mut(), None, false);
-        let capture = Arc::new(());
-        let weak = Arc::downgrade(&capture);
-        let handler = SharedHandler::new_shared(capture);
-        target.add_shared_handler_dependency(handler.clone());
-        drop(handler);
-        assert!(weak.upgrade().is_some());
-        std::thread::spawn(move || drop(target)).join().unwrap();
-        assert!(weak.upgrade().is_none());
-    }
-
-    #[test]
-    fn replacing_resource_dependencies_releases_the_previous_owner_after_unlock() {
-        let target = Arc::new(ManagedCResource::<u8>::with_pointer(std::ptr::null_mut(), None, false));
-        let dropped = std::rc::Rc::new(std::cell::Cell::new(0));
-        for value in 1..=3 {
-            let weak_target = Arc::downgrade(&target);
-            let observed = dropped.clone();
-            let parent = Arc::new(ManagedCResource::<i32>::with_pointer(
-                Box::into_raw(Box::new(value)),
-                Some(Box::new(move |pointer| {
-                    if let Some(target) = weak_target.upgrade() {
-                        assert!(target.dependencies.try_lock().is_ok());
-                    }
-                    observed.set(observed.get() + 1);
-                    // SAFETY: this cleanup owns the test allocation and runs once.
-                    unsafe { drop(Box::from_raw(*pointer)) };
-                    0
-                })),
-                false,
-            ));
-            let pointer = parent.get();
-            target.replace_resource_dependency("parent", parent.clone());
-            let recovered = target.get_dependency::<ResourceRef<ManagedCResource<i32>>>().unwrap();
-            assert!(Arc::ptr_eq(&recovered, &parent));
-            assert_eq!(recovered.get(), pointer);
-            assert_eq!(target.dependency_len(), 1);
-            drop(recovered);
-            drop(parent);
-            assert_eq!(dropped.get(), value - 1);
-        }
-        drop(target);
-        assert_eq!(dropped.get(), 3);
-    }
-
-    #[test]
-    fn generic_dependencies_and_callback_slots_still_return_their_parent() {
-        let pointer = Box::into_raw(Box::new(19i32));
-        let owner = Arc::new(ManagedCResource::with_pointer(pointer, None, true));
-        let weak = Arc::downgrade(&owner);
-        let erased = <LocalResource as AcceptDependency<ResourceRef<ManagedCResource<i32>>>>::retain(owner.clone());
-        assert!(dependency_resource::<u8, _>(&erased, None).is_none());
-        assert!(dependency_resource::<i32, _>(&erased, Some(std::ptr::null_mut())).is_none());
-        let recovered = dependency_resource(&erased, Some(pointer)).unwrap();
-        assert!(Arc::ptr_eq(&owner, &recovered));
-        let child = ManagedCResource::<u8>::with_pointer(std::ptr::null_mut(), None, false);
-        child.replace_callback_dependency("parent", Some(owner.clone()));
-        let from_slot = child.get_dependency::<ResourceRef<ManagedCResource<i32>>>().unwrap();
-        assert!(Arc::ptr_eq(&owner, &from_slot));
-        drop(owner);
-        drop(erased);
-        drop(child);
-        drop(recovered);
-        assert_eq!(Arc::strong_count(&from_slot), 1);
-        assert_eq!(unsafe { *from_slot.get() }, 19);
-        drop(from_slot);
-        assert!(weak.upgrade().is_none());
-    }
-
-    #[test]
-    fn a_direct_dependency_preserves_the_original_arc_and_checked_type() {
-        let pointer = Box::into_raw(Box::new(17i32));
-        let owner = Arc::new(ManagedCResource::with_pointer(pointer, None, true));
-        let weak = Arc::downgrade(&owner);
-        let erased = <LocalResource as AcceptHandleDependency<i32>>::retain_handle(owner.clone());
-        assert_eq!(Arc::strong_count(&owner), 2);
-        assert!(dependency_resource::<u8, _>(&erased, None).is_none());
-        assert!(dependency_resource::<i32, _>(&erased, Some(std::ptr::null_mut())).is_none());
-        assert_eq!(Arc::strong_count(&owner), 2);
-        let child = ManagedCResource::<u8>::with_pointer(std::ptr::null_mut(), None, false);
-        child.dependencies.lock().unwrap().push(ResourceDependency {
-            callback: None,
-            in_use: None,
-            clone_owner: Some(clone_dependency_owner::<i32>),
-            value: erased.clone(),
-        });
-        assert!(child.get_dependency::<ResourceRef<ManagedCResource<u8>>>().is_none());
-        let public_copy = child.get_dependency::<ResourceRef<ManagedCResource<i32>>>().unwrap();
-        assert!(Arc::ptr_eq(&owner, &public_copy));
-        drop(public_copy);
-        drop(child);
-        let recovered = dependency_resource(&erased, Some(pointer)).unwrap();
-        assert!(Arc::ptr_eq(&owner, &recovered));
-        drop(owner);
-        drop(erased);
-        assert_eq!(Arc::strong_count(&recovered), 1);
-        assert_eq!(unsafe { *recovered.get() }, 17);
-        drop(recovered);
-        assert!(weak.upgrade().is_none());
-    }
-
-    #[test]
-    fn native_cleanup_precedes_parent_dependencies_on_drop_and_unwind() {
-        struct Parent(std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>);
-        impl Drop for Parent {
-            fn drop(&mut self) {
-                self.0.borrow_mut().push("parent");
-            }
-        }
-        struct Native;
-        // SAFETY: this local test allocation has no concurrent access.
-        unsafe impl NativeResource for Native {
-            type Policy = LocalResource;
-            type Pointer = ReloadPointer;
-        }
-        for panic in [false, true] {
-            let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-            let native_events = events.clone();
-            let parent = Parent(events.clone());
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let value = CResource::new(Arc::new(ManagedCResource::with_pointer(
-                    Box::into_raw(Box::new(Native)),
-                    Some(Box::new(move |pointer| {
-                        native_events.borrow_mut().push("native");
-                        // SAFETY: this closure owns the test allocation and runs once.
-                        unsafe {
-                            drop(Box::from_raw(*pointer));
-                        }
-                        0
-                    })),
-                    false,
-                )));
-                value.add_dependency(parent);
-                if panic {
-                    panic!("after retaining parent");
-                }
-                let remaining = value.clone();
-                drop(value);
-                assert!(events.borrow().is_empty());
-                drop(remaining);
-            }));
-            assert_eq!(result.is_err(), panic);
-            assert_eq!(&*events.borrow(), &["native", "parent"]);
-        }
-    }
-
-    #[test]
-    fn copied_shared_dependencies_keep_the_same_parent_until_the_last_drop() {
-        struct SharedValue;
-        // SAFETY: this value has no native state or callback and can drop on any thread.
-        unsafe impl NativeResource for SharedValue {
-            type Policy = SharedResource;
-            type Pointer = ReloadPointer;
-        }
-        let owner = Arc::new(ManagedCResource::<SharedValue>::with_pointer(
-            Box::into_raw(Box::new(SharedValue)),
-            None,
-            true,
-        ));
-        let weak = Arc::downgrade(&owner);
-        let shared = <SharedResource as AcceptHandleDependency<SharedValue>>::retain_handle(owner.clone());
-        let local = <LocalResource as CopyDependencies<SharedResource>>::copy(shared.clone());
-        let source = ManagedCResource::<SharedValue>::with_pointer(std::ptr::null_mut(), None, false);
-        source.dependencies.lock().unwrap().push(ResourceDependency {
-            callback: None,
-            in_use: None,
-            clone_owner: Some(clone_dependency_owner::<SharedValue>),
-            value: shared.clone(),
-        });
-        let target = ManagedCResource::<i32>::with_pointer(std::ptr::null_mut(), None, false);
-        target.copy_dependencies_from(&source);
-        let copy = target
-            .get_dependency::<ResourceRef<ManagedCResource<SharedValue>>>()
-            .unwrap();
-        assert!(Arc::ptr_eq(&copy, &owner));
-        drop(copy);
-        drop(source);
-        drop(target);
-        let recovered = dependency_resource::<SharedValue, _>(&local, None).unwrap();
-        assert!(Arc::ptr_eq(&owner, &recovered));
-        drop(owner);
-        drop(shared);
-        drop(local);
-        assert_eq!(Arc::strong_count(&recovered), 1);
-        std::thread::spawn(move || drop(recovered)).join().unwrap();
-        assert!(weak.upgrade().is_none());
     }
 }

@@ -19,11 +19,9 @@ fn frame() -> aeron_data_header_t {
 
 fn claim<'a>(header: &'a mut aeron_data_header_t, payload: &'a mut [u8]) -> AeronClaim<'a> {
     AeronClaim {
-        native: aeron_buffer_claim_t {
-            frame_header: (header as *mut aeron_data_header_t).cast(),
-            data: payload.as_mut_ptr(),
-            length: payload.len(),
-        },
+        frame_header: std::ptr::NonNull::from(header).cast(),
+        data: std::ptr::NonNull::new(payload.as_mut_ptr()).unwrap(),
+        length: payload.len(),
         position: 1234,
         _publication: std::marker::PhantomData,
     }

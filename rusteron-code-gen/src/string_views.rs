@@ -1,4 +1,4 @@
-//! Borrowing and output buffer contracts for native text.
+//! Borrowing rules for text returned by native getters.
 
 use crate::Method;
 
@@ -9,44 +9,6 @@ pub(crate) enum StringView {
     Static,
     Argument(&'static str),
     Unchecked,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum StringOutput {
-    NeedsInitializedBuffer,
-    // C does not read the buffer. On success it writes through NUL or leaves the
-    // buffer untouched. Seeding its first byte makes untouched output empty.
-    NulTerminated,
-}
-
-// Audited native output contracts. A char pointer and capacity alone do not
-// guarantee NUL termination or permit passing uninitialized storage to C.
-const NUL_TERMINATED_OUTPUTS: &[(&str, &str)] = &[
-    ("aeron_uri_sprint", "aeron_uri_t"),
-    ("aeron_uri_string_builder_sprint", "aeron_uri_string_builder_t"),
-    ("aeron_subscription_resolved_endpoint", "aeron_subscription_t"),
-    (
-        "aeron_subscription_try_resolve_channel_endpoint_port",
-        "aeron_subscription_t",
-    ),
-    ("aeron_archive_poll_for_error_response", "aeron_archive_t"),
-];
-
-pub(crate) fn output(method: &Method) -> StringOutput {
-    let [receiver, buffer, capacity] = method.arguments.as_slice() else {
-        return StringOutput::NeedsInitializedBuffer;
-    };
-    if method.return_type.is_c_raw_int()
-        && buffer.is_mut_c_string()
-        && capacity.is_usize()
-        && NUL_TERMINATED_OUTPUTS.iter().any(|&(function, native)| {
-            method.fn_name == function && receiver.c_type.strip_prefix("* mut ") == Some(native)
-        })
-    {
-        StringOutput::NulTerminated
-    } else {
-        StringOutput::NeedsInitializedBuffer
-    }
 }
 
 pub(crate) fn method(wrapper: &str, method: &Method) -> StringView {
@@ -136,95 +98,6 @@ mod tests {
             },
             docs: Default::default(),
         }
-    }
-
-    #[test]
-    fn string_outputs_require_an_audited_native_signature() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("bindings/archive.rs");
-        let bindings = crate::parse_bindings(&path);
-        for &(name, receiver) in NUL_TERMINATED_OUTPUTS {
-            let method = bindings
-                .wrappers
-                .values()
-                .flat_map(|wrapper| &wrapper.methods)
-                .find(|method| method.fn_name == name)
-                .unwrap_or_else(|| panic!("missing native writer {name}"));
-            assert_eq!(output(method), StringOutput::NulTerminated, "{name}");
-
-            let mut changed = method.clone();
-            changed.fn_name.push_str("_unknown");
-            assert_eq!(output(&changed), StringOutput::NeedsInitializedBuffer);
-
-            for (argument, c_type) in [
-                (0, "* mut aeron_other_t".into()),
-                (0, format!("* const {receiver}")),
-                (0, format!("* mut * const {receiver}")),
-                (1, "* const :: std :: os :: raw :: c_char".into()),
-                (1, "* mut u8".into()),
-                (2, "u64".into()),
-            ] {
-                let mut changed = method.clone();
-                changed.arguments[argument].c_type = c_type;
-                assert_eq!(output(&changed), StringOutput::NeedsInitializedBuffer, "{changed:?}");
-            }
-
-            let mut changed = method.clone();
-            changed.return_type.c_type = "i64".into();
-            assert_eq!(output(&changed), StringOutput::NeedsInitializedBuffer);
-            let mut changed = method.clone();
-            changed.arguments.pop();
-            assert_eq!(output(&changed), StringOutput::NeedsInitializedBuffer);
-            let mut changed = method.clone();
-            changed.arguments.push(method.arguments[2].clone());
-            assert_eq!(output(&changed), StringOutput::NeedsInitializedBuffer);
-        }
-    }
-
-    #[test]
-    fn unknown_string_writers_keep_the_initialized_buffer_path() {
-        use quote::ToTokens;
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("bindings/archive.rs");
-        let bindings = crate::parse_bindings(&path);
-        let uri = &bindings.wrappers["aeron_uri_t"];
-        let writer = uri
-            .methods
-            .iter()
-            .find(|method| method.fn_name == "aeron_uri_sprint")
-            .unwrap();
-        let mut wrapper = uri.clone();
-        let mut unknown = writer.clone();
-        unknown.fn_name = "aeron_uri_future_writer".into();
-        unknown.struct_method_name = "future_writer".into();
-        wrapper.methods = vec![writer.clone(), unknown];
-        let generated = crate::generate_rust_code(
-            &wrapper,
-            &bindings.wrappers,
-            false,
-            false,
-            true,
-            &bindings.handlers,
-            &bindings.constants,
-        );
-        let file = syn::parse2::<syn::File>(generated).unwrap();
-        let bodies: std::collections::BTreeMap<_, _> = file
-            .items
-            .into_iter()
-            .filter_map(|item| match item {
-                syn::Item::Impl(item) => Some(item.items),
-                _ => None,
-            })
-            .flatten()
-            .filter_map(|item| match item {
-                syn::ImplItem::Fn(item) => Some((item.sig.ident.to_string(), item.block.to_token_stream().to_string())),
-                _ => None,
-            })
-            .collect();
-        let known = &bodies["sprint_into"];
-        assert!(!known.contains("resize"));
-        assert!(known.contains("CStr :: from_ptr"));
-        let unknown = &bodies["future_writer_into"];
-        assert!(unknown.contains("vec . resize (capacity , 0)"));
-        assert!(!unknown.contains("CStr :: from_ptr"));
     }
 
     #[test]

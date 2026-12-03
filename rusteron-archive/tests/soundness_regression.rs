@@ -96,43 +96,18 @@ fn rust_owned_client_cannot_be_transferred_to_archive_context() {
 
 #[test]
 fn deleting_one_proxy_clone_keeps_the_other_usable() {
-    let driver = rusteron_media_driver::testing::EmbeddedDriver::launch_with(|context| {
-        context.set_threading_mode(rusteron_media_driver::AeronThreadingMode::Shared)?;
-        Ok(())
-    })
-    .unwrap();
+    let driver = rusteron_media_driver::testing::EmbeddedDriver::launch().unwrap();
     let client = Aeron::connect_dir(driver.dir()).unwrap();
-    let timeout = Duration::from_secs(if std::env::var_os("RUSTERON_VALGRIND").is_some() {
-        90
-    } else {
-        30
-    });
     let publication = client
-        .add_exclusive_publication(c"aeron:ipc?term-length=64k", 87123, timeout)
+        .add_exclusive_publication(c"aeron:ipc?term-length=64k", 87123, Duration::from_secs(5))
         .unwrap();
     let context = AeronArchiveContext::new().unwrap();
     context.set_aeron(&client).unwrap();
-    let calls = std::rc::Rc::new(std::cell::Cell::new(0));
-    let weak = std::rc::Rc::downgrade(&calls);
-    let observed = calls.clone();
-    context
-        .set_error_handler(Some(move |_: i32, _: &str| observed.set(observed.get() + 1)))
-        .unwrap();
     let proxy = AeronArchiveProxy::new(&context, &publication, 1).unwrap();
     let remaining = proxy.clone();
     proxy.delete().unwrap();
-    let client_id = client.client_id();
-    drop(context);
-    drop(calls);
-    drop(publication);
-    drop(client);
-    assert_eq!(remaining.ctx().get_aeron().client_id(), client_id);
-    assert!(!remaining.exclusive_publication().is_closed());
-    remaining.ctx().invoke_error_handler(1, 0, c"retained proxy context");
-    assert_eq!(weak.upgrade().unwrap().get(), 1);
     remaining.set_control_session_id(42).unwrap();
     drop(remaining);
-    assert!(weak.upgrade().is_none());
 }
 
 #[test]
@@ -146,87 +121,4 @@ fn unset_persistent_subscription_counters_are_none() {
     assert!(context.get_join_difference_counter().is_none());
     assert!(context.get_live_left_counter().is_none());
     assert!(context.get_live_joined_counter().is_none());
-}
-
-#[test]
-fn inline_replay_params_send_the_same_native_requests_as_owned_params() {
-    let _start: fn(
-        &AeronArchive,
-        i64,
-        &std::ffi::CStr,
-        i32,
-        &AeronArchiveReplayParams<Inline<bindings::aeron_archive_replay_params_t>>,
-    ) -> Result<i64, AeronArchiveError> = AeronArchive::start_replay;
-
-    let driver = rusteron_media_driver::testing::EmbeddedDriver::launch().unwrap();
-    let client = Aeron::connect_dir(driver.dir()).unwrap();
-    let channel = c"aeron:ipc?term-length=64k";
-    let publication = client
-        .add_exclusive_publication(channel, 87124, Duration::from_secs(5))
-        .unwrap();
-    let subscription = client
-        .add_subscription(channel, 87124, Handlers::NONE, Handlers::NONE, Duration::from_secs(5))
-        .unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
-    while !publication.is_connected() {
-        assert!(std::time::Instant::now() < deadline);
-        std::thread::yield_now();
-    }
-    let context = AeronArchiveContext::new().unwrap();
-    context.set_aeron(&client).unwrap();
-    let proxy = AeronArchiveProxy::new(&context, &publication, 1).unwrap();
-    proxy.set_control_session_id(42).unwrap();
-    for bounded in [false, true] {
-        for size in [32, 256, 1408] {
-            let replay_channel = format!("aeron:ipc?alias={}", "x".repeat(size)).into_c_string();
-            let build = || {
-                let builder = AeronArchiveReplayParams::builder()
-                    .position(128)
-                    .length(4096)
-                    .file_io_max_length(8192)
-                    .replay_token(i64::MAX)
-                    .subscription_registration_id(11);
-                if bounded { builder.bounded_by(3) } else { builder }
-            };
-            let original = build().build().unwrap();
-            let owned = original.clone();
-            drop(original);
-            let inline = build().build_inline();
-            // SAFETY: both parameters own initialized scalar fields.
-            assert_eq!(unsafe { *owned.get_inner_ref() }, unsafe { *inline.get_inner_ref() });
-            for arm in 0..2 {
-                loop {
-                    let sent = if arm == 0 {
-                        proxy.replay(123, 456, &replay_channel, 101, &owned)
-                    } else {
-                        proxy.replay(123, 456, &replay_channel, 101, &inline)
-                    };
-                    if sent {
-                        break;
-                    }
-                    assert!(std::time::Instant::now() < deadline);
-                    std::thread::yield_now();
-                }
-            }
-            let mut requests = Vec::new();
-            let delivered = std::cell::Cell::new(0);
-            {
-                let mut assembler = FragmentAssembler::new(|bytes: &[u8], _: &AeronHeader| {
-                    requests.push(bytes.to_vec());
-                    delivered.set(delivered.get() + 1);
-                })
-                .unwrap();
-                loop {
-                    assembler.poll(&subscription, 10).unwrap();
-                    if delivered.get() == 2 {
-                        break;
-                    }
-                    assert!(std::time::Instant::now() < deadline);
-                    std::thread::yield_now();
-                }
-            }
-            assert_eq!(requests.len(), 2);
-            assert_eq!(requests[0], requests[1]);
-        }
-    }
 }

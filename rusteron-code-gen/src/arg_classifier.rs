@@ -303,30 +303,6 @@ fn setter_borrows_arg(method: &Method, arg: &Arg) -> bool {
     method.fn_name.contains("_set_") && !is_c_owned_set_type(&arg.c_type)
 }
 
-// Native pointer lifetimes are not expressed by the C types. Each contract names
-// a function, argument and pointee type whose data C consumes before returning.
-const CALL_BORROWED_ARGUMENTS: &[(&str, &str, &str)] = &[
-    ("aeron_archive_proxy_replay", "params", "aeron_archive_replay_params_t"),
-    ("aeron_archive_start_replay", "params", "aeron_archive_replay_params_t"),
-    (
-        "aeron_archive_proxy_replicate",
-        "params",
-        "aeron_archive_replication_params_t",
-    ),
-    (
-        "aeron_archive_replicate",
-        "params",
-        "aeron_archive_replication_params_t",
-    ),
-];
-
-fn borrows_argument_for_call(method: &Method, arg: &Arg) -> bool {
-    arg.is_single_mut_pointer()
-        && CALL_BORROWED_ARGUMENTS.iter().any(|&(function, name, native)| {
-            method.fn_name == function && arg.name == name && arg.base_type() == native
-        })
-}
-
 fn own_archive_callback_setter(name: &str) -> bool {
     name.starts_with("aeron_archive_context_set_")
 }
@@ -378,12 +354,10 @@ fn classify_arg(
         let borrows_for_copy = fn_name.ends_with("_copy")
             && !matching_wrapper.opaque
             && !matching_wrapper.borrows_native_storage(wrappers);
-        let borrows_for_call = borrows_argument_for_call(method, arg) && !setter_borrows_arg(method, arg);
         let arg_type = if ["_constants", "_buffers", "_values", "_image_retain", "_image_release"]
             .iter()
             .any(|suffix| fn_name.ends_with(suffix))
             || borrows_for_copy
-            || borrows_for_call
         {
             let class = format_ident!("{}", matching_wrapper.class_name);
             let native = format_ident!("{}", matching_wrapper.type_name);
@@ -523,7 +497,7 @@ fn classify_handler_arg(
         let registration = if own_archive_callback_setter(fn_name) {
             quote! {
                 if result >= 0 {
-                    self.inner.as_owned().unwrap().replace_shared_handler_dependency(#fn_name, #name.clone());
+                    self.inner.as_owned().unwrap().replace_handler_dependency(#fn_name, #name.clone());
                 }
             }
         } else {
@@ -531,7 +505,7 @@ fn classify_handler_arg(
                 if result >= 0 {
                     if let Some(__handler) = &#name {
                         if let Some(__inner) = self.inner.as_owned() {
-                            __inner.add_shared_handler_dependency(__handler.clone());
+                            __inner.add_dependency(__handler.clone());
                         }
                     }
                 }
@@ -693,37 +667,6 @@ mod tests {
             arguments: args,
             docs: Default::default(),
         }
-    }
-
-    #[test]
-    fn call_borrow_contracts_match_the_function_argument_and_type() {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("bindings/archive.rs");
-        let bindings = crate::parse_bindings(&path);
-        let mut matches = 0;
-        for wrapper in bindings.wrappers.values() {
-            for method in &wrapper.methods {
-                for arg in &method.arguments {
-                    if !borrows_argument_for_call(method, arg) {
-                        continue;
-                    }
-                    matches += 1;
-                    let mut changed = arg.clone();
-                    for (name, c_type) in [
-                        ("other", arg.c_type.as_str()),
-                        (arg.name.as_str(), "* mut aeron_other_t"),
-                        (arg.name.as_str(), "* mut * mut aeron_archive_replay_params_t"),
-                    ] {
-                        changed.name = name.into();
-                        changed.c_type = c_type.into();
-                        assert!(!borrows_argument_for_call(method, &changed));
-                    }
-                    let mut unrelated = method.clone();
-                    unrelated.fn_name.push_str("_async");
-                    assert!(!borrows_argument_for_call(&unrelated, arg));
-                }
-            }
-        }
-        assert_eq!(matches, CALL_BORROWED_ARGUMENTS.len());
     }
 
     #[test]
