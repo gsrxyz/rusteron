@@ -142,7 +142,9 @@ pub fn append_to_file(file_path: &str, code: &str) -> std::io::Result<()> {
 
 #[allow(dead_code)]
 pub fn format_with_rustfmt(code: &str) -> Result<String, std::io::Error> {
+    // Published crates have no workspace rustfmt.toml, and rustfmt on stdin defaults to edition 2015
     let mut rustfmt = Command::new("rustfmt")
+        .args(["--edition", "2024"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
