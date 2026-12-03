@@ -147,3 +147,25 @@ fn credentials_supplier_panic_does_not_unwind_through_c() {
     assert!(unsafe { aeron_archive_credentials_supplier_on_challenge(supplier.get_inner(), &mut challenge).is_null() });
     assert_eq!(calls.get(), 2);
 }
+
+#[test]
+fn debug_output_never_contains_credentials() {
+    let secret = "hunter2-secret";
+    let mut context = AeronArchiveContext::new().unwrap();
+    context.set_credentials(secret.as_bytes()).unwrap();
+    let supplier = context.credentials_supplier();
+    let supplied = supplier.encoded_credentials().unwrap();
+    let builder = AeronArchiveReplicationParams::builder().encoded_credentials(secret);
+    let builder_debug = format!("{builder:?}");
+    let params = builder.build().unwrap();
+    let leaks: Vec<String> = [
+        builder_debug,
+        format!("{supplied:?}"),
+        format!("{:?}", params.encoded_credentials()),
+        format!("{:?}", *params),
+    ]
+    .into_iter()
+    .filter(|debug| debug.contains(secret))
+    .collect();
+    assert!(leaks.is_empty(), "Debug output shows the secret: {leaks:#?}");
+}

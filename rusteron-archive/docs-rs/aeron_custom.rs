@@ -3032,7 +3032,17 @@ pub struct AeronArchiveReplicationParamsBuilder {
     subscription_tag_id: Option<i64>,
     file_io_max_length: Option<i32>,
     replication_session_id: Option<i32>,
-    encoded_credentials: Option<String>,
+    encoded_credentials: Option<RedactedString>,
+}
+
+/// Keeps a secret out of derived `Debug` output.
+#[derive(Clone)]
+struct RedactedString(String);
+
+impl std::fmt::Debug for RedactedString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
 }
 
 impl AeronArchiveReplicationParams {
@@ -3098,7 +3108,7 @@ impl AeronArchiveReplicationParamsBuilder {
 
     /// Credentials passed to the source archive (simple authentication only).
     pub fn encoded_credentials(mut self, credentials: &str) -> Self {
-        self.encoded_credentials = Some(credentials.to_string());
+        self.encoded_credentials = Some(RedactedString(credentials.to_string()));
         self
     }
 
@@ -3110,7 +3120,7 @@ impl AeronArchiveReplicationParamsBuilder {
         let live_destination = c_string(self.live_destination)?;
         let replication_channel = c_string(self.replication_channel)?;
         let src_response_channel = c_string(self.src_response_channel)?;
-        let credentials_str = c_string(self.encoded_credentials)?;
+        let credentials_str = c_string(self.encoded_credentials.map(|credentials| credentials.0))?;
         let credentials_len = u32::try_from(credentials_str.as_bytes().len())
             .map_err(|_| AeronCError::with_message(-1, "credentials exceed the native u32 length limit"))?;
         // Params and their clones must keep all native pointers valid.
