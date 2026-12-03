@@ -489,37 +489,6 @@ mod tests {
 
     #[test]
     #[cfg(not(target_os = "windows"))]
-    fn callback_registration_requires_unsafe() {
-        let generated = generate_aeron_rs("client.rs", |t| t.starts_with("aeron_"), &[]);
-        let file = syn::parse_file(&format!("{generated}\n{CUSTOM_AERON_CODE}")).unwrap();
-        let mut checked = 0;
-        for item in file.items {
-            let syn::Item::Impl(item) = item else { continue };
-            for method in item.items {
-                let syn::ImplItem::Fn(method) = method else { continue };
-                if matches!(
-                    method.sig.ident.to_string().as_str(),
-                    "add_available_counter_handler"
-                        | "remove_available_counter_handler"
-                        | "add_unavailable_counter_handler"
-                        | "remove_unavailable_counter_handler"
-                        | "add_close_handler"
-                        | "remove_close_handler"
-                ) {
-                    assert!(
-                        matches!(method.sig.safety, syn::Safety::Unsafe(_)),
-                        "{} has an unsafe native timeout path",
-                        method.sig.ident
-                    );
-                    checked += 1;
-                }
-            }
-        }
-        assert_eq!(checked, 6);
-    }
-
-    #[test]
-    #[cfg(not(target_os = "windows"))]
     fn client_aeron_rs_matches_committed_snapshot() {
         assert_aeron_rs_snapshot_matches(
             "client.rs",

@@ -4,17 +4,12 @@ Main changes, newest first, grouped by published crate version. Release-only
 commits, build logs, and changes later reverted or superseded are omitted.
 Early history predating the available release tags is grouped separately.
 
-## Unreleased
+## 0.3.5
 
-- URI boolean, media and control-mode setters use static C strings.
-  They no longer allocate temporary Rust strings before calling Aeron C.
-- Counter key searches skip label decoding. Aeron C still scans the counters,
-  and Rust still catches predicate panics before they reach C.
-- Breaking: client add/remove methods for counter and close handlers require
-  `unsafe`. Aeron C can leave a stack command queued on conductor timeout.
-  Add operations retain callback state before the native call, including errors.
-- The Archive proxy clone test uses a 64 KiB IPC term so its log fits in small
-  shared-memory mounts.
+- Redact archive credentials in debug
+- URI sparse setter improvements
+- Counter key search improvements
+- Counter and close handlers are retained even when adding them fails
 
 ## 0.3.4
 

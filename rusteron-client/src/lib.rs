@@ -1097,16 +1097,13 @@ mod tests {
         let close_pair = AeronCloseClientPair::new(Some(&watched()))?;
         let available_pair = AeronAvailableCounterPair::new(Some(&watched()))?;
         let unavailable_pair = AeronUnavailableCounterPair::new(Some(&watched()))?;
-        // SAFETY: invoker mode processes these commands synchronously on this thread.
-        unsafe {
-            aeron.add_close_handler(&close_pair)?;
-            aeron.add_available_counter_handler(&available_pair)?;
-            aeron.add_unavailable_counter_handler(&unavailable_pair)?;
-            aeron.remove_available_counter_handler(&available_pair)?;
-            aeron.remove_unavailable_counter_handler(&unavailable_pair)?;
-            aeron.remove_close_handler(&close_pair)?;
-            aeron.add_close_handler(&close_pair)?;
-        }
+        aeron.add_close_handler(&close_pair)?;
+        aeron.add_available_counter_handler(&available_pair)?;
+        aeron.add_unavailable_counter_handler(&unavailable_pair)?;
+        aeron.remove_available_counter_handler(&available_pair)?;
+        aeron.remove_unavailable_counter_handler(&unavailable_pair)?;
+        aeron.remove_close_handler(&close_pair)?;
+        aeron.add_close_handler(&close_pair)?;
         drop((close_pair, available_pair, unavailable_pair));
         assert_eq!(
             dropped.load(Ordering::SeqCst),

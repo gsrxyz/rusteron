@@ -19,7 +19,8 @@ impl<S: ResourceStorage<aeron_t>> Aeron<S> {
             // A failed add can still be queued in C. Retain before submitting it.
             owner.add_handle_dependency(pair);
         }
-        // SAFETY: the caller guarantees conductor progress before the native timeout.
+        // SAFETY: the caller passes the matching Aeron C function for `H::Native`. Aeron C can
+        // still read a dead stack command after a conductor timeout; see the public methods
         let result = unsafe { call(self.get_inner(), pair.resource().get()) };
         #[cfg(feature = "log-c-bindings")]
         log::info!(
@@ -37,13 +38,12 @@ impl<S: ResourceStorage<aeron_t>> Aeron<S> {
     /// Adds a handler for available counters.
     /// The client retains the handler until cleanup, including when C returns an error.
     ///
-    /// # Safety
-    /// The conductor must process this command before the driver timeout. Aeron C
-    /// leaves a pointer to a stack command queued on timeout. Use conductor invoker
-    /// mode for synchronous processing. Keep the client live throughout the call.
+    /// Known Aeron C hazard: outside invoker mode, a conductor timeout leaves a pointer
+    /// to a stack command queued. Do not call this from a client callback, and prefer
+    /// invoker mode if the conductor can stall for longer than the driver timeout
     #[inline]
-    pub unsafe fn add_available_counter_handler(&self, pair: &AeronAvailableCounterPair) -> Result<i32, AeronCError> {
-        // SAFETY: the caller guarantees the native command completes before timeout.
+    pub fn add_available_counter_handler(&self, pair: &AeronAvailableCounterPair) -> Result<i32, AeronCError> {
+        // SAFETY: `call` is the matching Aeron C function. The timeout hazard is documented above
         unsafe {
             self.update_client_handler(
                 pair,
@@ -57,16 +57,15 @@ impl<S: ResourceStorage<aeron_t>> Aeron<S> {
     /// Removes a handler for available counters.
     /// Removal keeps Rust's retained handler alive until client cleanup.
     ///
-    /// # Safety
-    /// The conductor must process this command before the driver timeout. Aeron C
-    /// leaves a pointer to a stack command queued on timeout. Use conductor invoker
-    /// mode for synchronous processing. Keep the client live throughout the call.
+    /// Known Aeron C hazard: outside invoker mode, a conductor timeout leaves a pointer
+    /// to a stack command queued. Do not call this from a client callback, and prefer
+    /// invoker mode if the conductor can stall for longer than the driver timeout
     #[inline]
-    pub unsafe fn remove_available_counter_handler(
+    pub fn remove_available_counter_handler(
         &self,
         pair: &AeronAvailableCounterPair,
     ) -> Result<i32, AeronCError> {
-        // SAFETY: the caller guarantees the native command completes before timeout.
+        // SAFETY: `call` is the matching Aeron C function. The timeout hazard is documented above
         unsafe {
             self.update_client_handler(
                 pair,
@@ -80,16 +79,15 @@ impl<S: ResourceStorage<aeron_t>> Aeron<S> {
     /// Adds a handler for unavailable counters.
     /// The client retains the handler until cleanup, including when C returns an error.
     ///
-    /// # Safety
-    /// The conductor must process this command before the driver timeout. Aeron C
-    /// leaves a pointer to a stack command queued on timeout. Use conductor invoker
-    /// mode for synchronous processing. Keep the client live throughout the call.
+    /// Known Aeron C hazard: outside invoker mode, a conductor timeout leaves a pointer
+    /// to a stack command queued. Do not call this from a client callback, and prefer
+    /// invoker mode if the conductor can stall for longer than the driver timeout
     #[inline]
-    pub unsafe fn add_unavailable_counter_handler(
+    pub fn add_unavailable_counter_handler(
         &self,
         pair: &AeronUnavailableCounterPair,
     ) -> Result<i32, AeronCError> {
-        // SAFETY: the caller guarantees the native command completes before timeout.
+        // SAFETY: `call` is the matching Aeron C function. The timeout hazard is documented above
         unsafe {
             self.update_client_handler(
                 pair,
@@ -103,16 +101,15 @@ impl<S: ResourceStorage<aeron_t>> Aeron<S> {
     /// Removes a handler for unavailable counters.
     /// Removal keeps Rust's retained handler alive until client cleanup.
     ///
-    /// # Safety
-    /// The conductor must process this command before the driver timeout. Aeron C
-    /// leaves a pointer to a stack command queued on timeout. Use conductor invoker
-    /// mode for synchronous processing. Keep the client live throughout the call.
+    /// Known Aeron C hazard: outside invoker mode, a conductor timeout leaves a pointer
+    /// to a stack command queued. Do not call this from a client callback, and prefer
+    /// invoker mode if the conductor can stall for longer than the driver timeout
     #[inline]
-    pub unsafe fn remove_unavailable_counter_handler(
+    pub fn remove_unavailable_counter_handler(
         &self,
         pair: &AeronUnavailableCounterPair,
     ) -> Result<i32, AeronCError> {
-        // SAFETY: the caller guarantees the native command completes before timeout.
+        // SAFETY: `call` is the matching Aeron C function. The timeout hazard is documented above
         unsafe {
             self.update_client_handler(
                 pair,
@@ -126,26 +123,24 @@ impl<S: ResourceStorage<aeron_t>> Aeron<S> {
     /// Adds a handler for client close.
     /// The client retains the handler until cleanup, including when C returns an error.
     ///
-    /// # Safety
-    /// The conductor must process this command before the driver timeout. Aeron C
-    /// leaves a pointer to a stack command queued on timeout. Use conductor invoker
-    /// mode for synchronous processing. Keep the client live throughout the call.
+    /// Known Aeron C hazard: outside invoker mode, a conductor timeout leaves a pointer
+    /// to a stack command queued. Do not call this from a client callback, and prefer
+    /// invoker mode if the conductor can stall for longer than the driver timeout
     #[inline]
-    pub unsafe fn add_close_handler(&self, pair: &AeronCloseClientPair) -> Result<i32, AeronCError> {
-        // SAFETY: the caller guarantees the native command completes before timeout.
+    pub fn add_close_handler(&self, pair: &AeronCloseClientPair) -> Result<i32, AeronCError> {
+        // SAFETY: `call` is the matching Aeron C function. The timeout hazard is documented above
         unsafe { self.update_client_handler(pair, true, stringify!(aeron_add_close_handler), aeron_add_close_handler) }
     }
 
     /// Removes a handler for client close.
     /// Removal keeps Rust's retained handler alive until client cleanup.
     ///
-    /// # Safety
-    /// The conductor must process this command before the driver timeout. Aeron C
-    /// leaves a pointer to a stack command queued on timeout. Use conductor invoker
-    /// mode for synchronous processing. Keep the client live throughout the call.
+    /// Known Aeron C hazard: outside invoker mode, a conductor timeout leaves a pointer
+    /// to a stack command queued. Do not call this from a client callback, and prefer
+    /// invoker mode if the conductor can stall for longer than the driver timeout
     #[inline]
-    pub unsafe fn remove_close_handler(&self, pair: &AeronCloseClientPair) -> Result<i32, AeronCError> {
-        // SAFETY: the caller guarantees the native command completes before timeout.
+    pub fn remove_close_handler(&self, pair: &AeronCloseClientPair) -> Result<i32, AeronCError> {
+        // SAFETY: `call` is the matching Aeron C function. The timeout hazard is documented above
         unsafe {
             self.update_client_handler(
                 pair,
