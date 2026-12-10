@@ -912,6 +912,45 @@ impl<T: NativeResource> std::fmt::Debug for Borrowed<T> {
         f.debug_tuple("Borrowed").field(&self.0).finish()
     }
 }
+#[doc = " A native object that C lends to a callback on the client conductor thread, such as the"]
+#[doc = " subscription and image of an image callback, while its owning handle may be in use on"]
+#[doc = " another thread. A handle with this storage has only the methods that are safe there, and it"]
+#[doc = " cannot leave the call or value that lent it"]
+pub struct Lent<'a, T: NativeResource>(std::ptr::NonNull<T>, std::marker::PhantomData<&'a T>);
+impl<T: NativeResource> Lent<'_, T> {
+    #[doc = " Panics if `ptr` is null"]
+    #[doc = ""]
+    #[doc = " # Safety"]
+    #[doc = " `ptr` points to a live native object for as long as this borrow is used"]
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) unsafe fn new(ptr: *mut T) -> Self {
+        Self(
+            std::ptr::NonNull::new(ptr).expect("native getter returned null"),
+            std::marker::PhantomData,
+        )
+    }
+}
+impl<T: NativeResource> resource_sealed::Storage for Lent<'_, T> {}
+impl<T: NativeResource> ResourceStorage<T> for Lent<'_, T> {
+    #[inline(always)]
+    fn get(&self) -> *mut T {
+        self.0.as_ptr()
+    }
+}
+impl<T: NativeResource> std::fmt::Debug for Lent<'_, T> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Lent").field(&self.0).finish()
+    }
+}
+#[doc = " Storage of a handle used on its owner's thread: every storage except [`Lent`]. Methods"]
+#[doc = " that must not run on the client conductor thread, such as a subscription's polls, need it"]
+pub trait OwnerThread<T: NativeResource>: ResourceStorage<T> {}
+impl<T: NativeResource> OwnerThread<T> for CResource<T> {}
+impl<T: NativeResource> OwnerThread<T> for LiveCResource<T> {}
+impl<T: NativeResource> OwnerThread<T> for Inline<T> {}
+impl<T: NativeResource> OwnerThread<T> for ScopedInline<'_, T> {}
+impl<T: NativeResource> OwnerThread<T> for Borrowed<T> {}
 #[doc = " Storage allowed for audited shared wrappers. Retained dependencies and cleanup"]
 #[doc = " must also be safe to use and drop across threads."]
 #[doc(hidden)]
@@ -5900,7 +5939,9 @@ impl<S: ResourceStorage<aeron_buffer_claim_t>> AeronBufferClaim<S> {
     #[doc = "Commit the given buffer_claim as a complete message available for consumption."]
     #[doc = ""]
     #[doc = " \n# Return\n 0 for success or -1 for error."]
-    pub fn commit(&self) -> Result<i32, AeronCError> {
+    #[doc = "# Safety"]
+    #[doc = "C follows the pointers stored in this struct, which keeps nothing alive. They must come from the successful native call that filled it, and that handle and its client must still be open: closing either unmaps the buffer. The claim must not be finished yet. Zeroed, stale or finished storage is undefined behaviour, even through a clone. No slice or header from `data` or `frame_header_mut`, of this struct or a clone, may be in use during the call. Prefer a lifetime-bound form, such as `try_claim_owned`, where there is one."]
+    pub unsafe fn commit(&self) -> Result<i32, AeronCError> {
         unsafe {
             #[cfg(feature = "log-c-bindings")]
             log::info!(
@@ -5922,7 +5963,9 @@ impl<S: ResourceStorage<aeron_buffer_claim_t>> AeronBufferClaim<S> {
     #[doc = "Abort the given buffer_claim and assign its position as padding."]
     #[doc = ""]
     #[doc = " \n# Return\n 0 for success or -1 for error."]
-    pub fn abort(&self) -> Result<i32, AeronCError> {
+    #[doc = "# Safety"]
+    #[doc = "C follows the pointers stored in this struct, which keeps nothing alive. They must come from the successful native call that filled it, and that handle and its client must still be open: closing either unmaps the buffer. The claim must not be finished yet. Zeroed, stale or finished storage is undefined behaviour, even through a clone. No slice or header from `data` or `frame_header_mut`, of this struct or a clone, may be in use during the call. Prefer a lifetime-bound form, such as `try_claim_owned`, where there is one."]
+    pub unsafe fn abort(&self) -> Result<i32, AeronCError> {
         unsafe {
             #[cfg(feature = "log-c-bindings")]
             log::info!(
@@ -8697,7 +8740,9 @@ impl<S: ResourceStorage<aeron_context_t>> AeronContext<S> {
     }
     #[inline]
     #[doc = "Whether to use an invoker to control the conductor agent or spawn a thread."]
-    pub fn set_use_conductor_agent_invoker(&self, value: bool) -> Result<i32, AeronCError> {
+    #[doc = "# Safety"]
+    #[doc = "Aeron C does not synchronise this with the client conductor, and `Aeron: Sync` cannot check it. In agent-invoker mode, every call that reaches the conductor runs conductor work on the calling thread: `main_do_work`, `main_idle_strategy`, adding, closing or dropping the client, publications, subscriptions and counters, polling or dropping an unfinished async add, adding or removing destinations, `next_available_session_id` and handler changes, including those made inside blocking helpers and Archive calls. Make them from one thread at a time. Calling `main_idle_strategy` outside agent-invoker mode, or from another thread, races the background conductor thread, which owns the idle strategy state."]
+    pub unsafe fn set_use_conductor_agent_invoker(&self, value: bool) -> Result<i32, AeronCError> {
         self.inner.check_configurable()?;
         unsafe {
             #[cfg(feature = "log-c-bindings")]
@@ -13799,15 +13844,8 @@ impl AeronImageConstants {}
 impl<S: ResourceStorage<aeron_image_constants_t>> AeronImageConstants<S> {
     #[inline]
     #[must_use]
-    #[track_caller]
-    pub fn subscription(&self) -> Ref<'_, AeronSubscription> {
-        Ref::new(unsafe {
-            AeronSubscription::from_ptr(
-                std::ptr::NonNull::new(unsafe { self.get_inner_ref() }.subscription as *mut _)
-                    .expect("native getter returned null")
-                    .as_ptr(),
-            )
-        })
+    pub fn subscription(&self) -> AeronSubscription<Lent<'_, aeron_subscription_t>> {
+        AeronSubscription::from_resource(unsafe { Lent::new(self.get_inner_ref().subscription) })
     }
     #[inline]
     #[must_use]
@@ -13890,14 +13928,6 @@ impl<S: ResourceStorage<aeron_image_constants_t>> AeronImageConstants<S> {
     #[doc = r" is alive. Shared wrappers also require coordination with other threads."]
     pub unsafe fn get_inner_ref(&self) -> &aeron_image_constants_t {
         unsafe { self.inner.get().as_ref() }.expect("native resource was released")
-    }
-}
-impl<'a, S: ResourceStorage<aeron_image_constants_t>> Ref<'a, AeronImageConstants<S>> {
-    #[inline]
-    #[must_use]
-    #[track_caller]
-    pub fn subscription(&self) -> Ref<'a, AeronSubscription> {
-        Ref::new(self.value.subscription().value)
     }
 }
 impl AeronImageConstants {
@@ -13984,6 +14014,13 @@ pub struct AeronImage<S: ResourceStorage<aeron_image_t> = LiveCResource<aeron_im
 }
 #[doc = r" Non-owning form used in callbacks and lifetime-bound getters."]
 pub type AeronImageRef = AeronImage<Borrowed<aeron_image_t>>;
+#[doc = r" Form lent to callbacks that run on the client conductor thread, and to values"]
+#[doc = r" read from it. It has only the methods that are safe there."]
+#[doc = r""]
+#[doc = r" Why: `image_count`, `is_connected` and the image-list walks mark the newest image"]
+#[doc = r" list as seen, which lets the conductor free the list a concurrent `poll` is still"]
+#[doc = r" reading (a use-after-free in Aeron C), so this form omits them."]
+pub type AeronImageLent<'a> = AeronImage<Lent<'a, aeron_image_t>>;
 impl<S: ResourceStorage<aeron_image_t>> resource_sealed::Handle for AeronImage<S> {}
 impl<S: ResourceStorage<aeron_image_t>> ResourceHandle for AeronImage<S> {
     type Native = aeron_image_t;
@@ -14022,121 +14059,7 @@ impl<S: ResourceStorage<aeron_image_t>> core::fmt::Debug for AeronImage<S> {
     }
 }
 impl AeronImage<LiveCResource<aeron_image_t>> {}
-impl AeronImage {}
-impl<S: ResourceStorage<aeron_image_t>> AeronImage<S> {
-    #[inline]
-    #[doc = "Release an image that was retained by aeron_subscription_image_by_session_id or"]
-    #[doc = " aeron_subscription_image_at_index."]
-    #[doc = ""]
-    #[doc = " Unlike aeron_subscription_image_release, this function unconditionally decrements the reference"]
-    #[doc = " count and is safe to call after the image has become unavailable (i.e. after it has been removed"]
-    #[doc = " from the subscription's image list)."]
-    #[doc = ""]
-    #[doc = " \n# Return\n 0 for success and -1 for error."]
-    pub fn release(&self) -> Result<i32, AeronCError> {
-        unsafe {
-            #[cfg(feature = "log-c-bindings")]
-            log::info!(
-                "{}({})",
-                stringify!(aeron_image_release),
-                [concat!("image", ": ", stringify!(*mut aeron_image_t)).to_string()].join(", ")
-            );
-            let result = aeron_image_release(self.get_inner());
-            #[cfg(feature = "log-c-bindings")]
-            log::info!("  -> {:?}", result);
-            if result < 0 {
-                return Err(AeronCError::from_code(result));
-            } else {
-                return Ok(result);
-            }
-        }
-    }
-    #[inline]
-    #[doc = "Fill in a structure with the constants in use by a image."]
-    #[doc = ""]
-    #[doc = "# Parameters\n \n - `constants` structure to fill in with the constants"]
-    #[doc = " \n# Return\n 0 for success and -1 for error."]
-    #[doc = "# Safety"]
-    #[doc = "The output may contain borrowed native pointers. Do not use those pointers after the queried handle is dropped or changed. Prefer the lifetime-bound `get_constants`, `get_buffers` or `get_values` method."]
-    pub unsafe fn constants(
-        &self,
-        constants: &AeronImageConstants<impl ResourceStorage<aeron_image_constants_t>>,
-    ) -> Result<i32, AeronCError> {
-        unsafe {
-            #[cfg(feature = "log-c-bindings")]
-            log::info!(
-                "{}({})",
-                stringify!(aeron_image_constants),
-                [
-                    concat!("image", ": ", stringify!(*mut aeron_image_t)).to_string(),
-                    concat!("constants", ": ", stringify!(*mut aeron_image_constants_t)).to_string()
-                ]
-                .join(", ")
-            );
-            let result = aeron_image_constants(self.get_inner(), constants.get_inner());
-            #[cfg(feature = "log-c-bindings")]
-            log::info!("  -> {:?}", result);
-            if result < 0 {
-                return Err(AeronCError::from_code(result));
-            } else {
-                return Ok(result);
-            }
-        }
-    }
-    #[inline]
-    #[doc = "Fill in a structure with the constants in use by a image."]
-    #[doc = ""]
-    pub fn get_constants(&self) -> Result<AeronImageConstants<ScopedInline<'_, aeron_image_constants_t>>, AeronCError> {
-        let mut value = std::mem::MaybeUninit::uninit();
-        let code = unsafe { aeron_image_constants(self.get_inner(), value.as_mut_ptr()) };
-        if code < 0 {
-            return Err(AeronCError::from_code(code));
-        }
-        Ok(AeronImageConstants::from_resource(ScopedInline {
-            value: Inline::new(unsafe { value.assume_init() }),
-            _owner: std::marker::PhantomData,
-        }))
-    }
-    #[inline]
-    #[doc = "`get_constants()?.correlation_id()`. Call `get_constants()` once to read several fields"]
-    pub fn correlation_id(&self) -> Result<i64, AeronCError> {
-        Ok(self.get_constants()?.correlation_id())
-    }
-    #[inline]
-    #[doc = "`get_constants()?.join_position()`. Call `get_constants()` once to read several fields"]
-    pub fn join_position(&self) -> Result<i64, AeronCError> {
-        Ok(self.get_constants()?.join_position())
-    }
-    #[inline]
-    #[doc = "`get_constants()?.position_bits_to_shift()`. Call `get_constants()` once to read several fields"]
-    pub fn position_bits_to_shift(&self) -> Result<usize, AeronCError> {
-        Ok(self.get_constants()?.position_bits_to_shift())
-    }
-    #[inline]
-    #[doc = "`get_constants()?.term_buffer_length()`. Call `get_constants()` once to read several fields"]
-    pub fn term_buffer_length(&self) -> Result<usize, AeronCError> {
-        Ok(self.get_constants()?.term_buffer_length())
-    }
-    #[inline]
-    #[doc = "`get_constants()?.mtu_length()`. Call `get_constants()` once to read several fields"]
-    pub fn mtu_length(&self) -> Result<usize, AeronCError> {
-        Ok(self.get_constants()?.mtu_length())
-    }
-    #[inline]
-    #[doc = "`get_constants()?.session_id()`. Call `get_constants()` once to read several fields"]
-    pub fn session_id(&self) -> Result<i32, AeronCError> {
-        Ok(self.get_constants()?.session_id())
-    }
-    #[inline]
-    #[doc = "`get_constants()?.initial_term_id()`. Call `get_constants()` once to read several fields"]
-    pub fn initial_term_id(&self) -> Result<i32, AeronCError> {
-        Ok(self.get_constants()?.initial_term_id())
-    }
-    #[inline]
-    #[doc = "`get_constants()?.subscriber_position_id()`. Call `get_constants()` once to read several fields"]
-    pub fn subscriber_position_id(&self) -> Result<i32, AeronCError> {
-        Ok(self.get_constants()?.subscriber_position_id())
-    }
+impl<S: OwnerThread<aeron_image_t>> AeronImage<S> {
     #[inline]
     #[doc = "The position this image has been consumed to by the subscriber."]
     #[doc = ""]
@@ -14150,88 +14073,6 @@ impl<S: ResourceStorage<aeron_image_t>> AeronImage<S> {
                 [concat!("image", ": ", stringify!(*mut aeron_image_t)).to_string()].join(", ")
             );
             let result = aeron_image_position(self.get_inner());
-            #[cfg(feature = "log-c-bindings")]
-            log::info!("  -> {:?}", result);
-            result.into()
-        }
-    }
-    #[inline]
-    #[must_use]
-    #[doc = "Is the current consumed position at the end of the stream?"]
-    #[doc = ""]
-    #[doc = " \n# Return\n true if at the end of the stream or false if not."]
-    pub fn is_end_of_stream(&self) -> bool {
-        unsafe {
-            #[cfg(feature = "log-c-bindings")]
-            log::info!(
-                "{}({})",
-                stringify!(aeron_image_is_end_of_stream),
-                [concat!("image", ": ", stringify!(*mut aeron_image_t)).to_string()].join(", ")
-            );
-            let result = aeron_image_is_end_of_stream(self.get_inner());
-            #[cfg(feature = "log-c-bindings")]
-            log::info!("  -> {:?}", result);
-            result.into()
-        }
-    }
-    #[inline]
-    #[doc = "The position the stream reached when EOS was received from the publisher. The position will be"]
-    #[doc = " INT64_MAX until the stream ends and EOS is set."]
-    #[doc = ""]
-    #[doc = " \n# Return\n position the stream reached when EOS was received from the publisher. Or -1 for error."]
-    pub fn end_of_stream_position(&self) -> i64 {
-        unsafe {
-            #[cfg(feature = "log-c-bindings")]
-            log::info!(
-                "{}({})",
-                stringify!(aeron_image_end_of_stream_position),
-                [concat!("image", ": ", stringify!(*mut aeron_image_t)).to_string()].join(", ")
-            );
-            let result = aeron_image_end_of_stream_position(self.get_inner());
-            #[cfg(feature = "log-c-bindings")]
-            log::info!("  -> {:?}", result);
-            result.into()
-        }
-    }
-    #[inline]
-    #[doc = "Count of observed active transports within the image liveness timeout."]
-    #[doc = ""]
-    #[doc = " If the image is closed, then this is 0. This may also be 0 if no actual datagrams have arrived. IPC"]
-    #[doc = " Images also will be 0."]
-    #[doc = ""]
-    #[doc = " \n# Return\n count of active transports - 0 if Image is closed, no datagrams yet, or IPC. Or -1 for error."]
-    pub fn active_transport_count(&self) -> Result<i32, AeronCError> {
-        unsafe {
-            #[cfg(feature = "log-c-bindings")]
-            log::info!(
-                "{}({})",
-                stringify!(aeron_image_active_transport_count),
-                [concat!("image", ": ", stringify!(*mut aeron_image_t)).to_string()].join(", ")
-            );
-            let result = aeron_image_active_transport_count(self.get_inner());
-            #[cfg(feature = "log-c-bindings")]
-            log::info!("  -> {:?}", result);
-            if result < 0 {
-                return Err(AeronCError::from_code(result));
-            } else {
-                return Ok(result);
-            }
-        }
-    }
-    #[inline]
-    #[must_use]
-    #[doc = "Was the associated publication revoked?"]
-    #[doc = ""]
-    #[doc = " \n# Return\n true if the associated publication was revoked."]
-    pub fn is_publication_revoked(&self) -> bool {
-        unsafe {
-            #[cfg(feature = "log-c-bindings")]
-            log::info!(
-                "{}({})",
-                stringify!(aeron_image_is_publication_revoked),
-                [concat!("image", ": ", stringify!(*mut aeron_image_t)).to_string()].join(", ")
-            );
-            let result = aeron_image_is_publication_revoked(self.get_inner());
             #[cfg(feature = "log-c-bindings")]
             log::info!("  -> {:?}", result);
             result.into()
@@ -14830,22 +14671,6 @@ impl<S: ResourceStorage<aeron_image_t>> AeronImage<S> {
         }
     }
     #[inline]
-    #[must_use]
-    pub fn is_closed(&self) -> bool {
-        unsafe {
-            #[cfg(feature = "log-c-bindings")]
-            log::info!(
-                "{}({})",
-                stringify!(aeron_image_is_closed),
-                [concat!("image", ": ", stringify!(*mut aeron_image_t)).to_string()].join(", ")
-            );
-            let result = aeron_image_is_closed(self.get_inner());
-            #[cfg(feature = "log-c-bindings")]
-            log::info!("  -> {:?}", result);
-            result.into()
-        }
-    }
-    #[inline]
     pub fn reject(&self, reason: &std::ffi::CStr) -> Result<i32, AeronCError> {
         unsafe {
             #[cfg(feature = "log-c-bindings")]
@@ -14872,6 +14697,222 @@ impl<S: ResourceStorage<aeron_image_t>> AeronImage<S> {
     #[inline(always)]
     pub fn as_ref(&self) -> Ref<'_, Self> {
         Ref::new(Self::from_borrowed(unsafe { Borrowed::new(self.inner.get()) }))
+    }
+}
+impl AeronImage {}
+impl<S: ResourceStorage<aeron_image_t>> AeronImage<S> {
+    #[inline]
+    #[doc = "Release an image that was retained by aeron_subscription_image_by_session_id or"]
+    #[doc = " aeron_subscription_image_at_index."]
+    #[doc = ""]
+    #[doc = " Unlike aeron_subscription_image_release, this function unconditionally decrements the reference"]
+    #[doc = " count and is safe to call after the image has become unavailable (i.e. after it has been removed"]
+    #[doc = " from the subscription's image list)."]
+    #[doc = ""]
+    #[doc = " \n# Return\n 0 for success and -1 for error."]
+    #[doc = "# Safety"]
+    #[doc = "This bypasses Rust ownership. Keep all retained pointers valid until native cleanup. Initializers require exclusive access and must not overwrite live native state or invalidate borrowed views. After raw removal or deletion, prevent all further access and Rust cleanup through every alias. Prefer the owning handle's constructor, close or cancel method."]
+    pub unsafe fn release(&self) -> Result<i32, AeronCError> {
+        unsafe {
+            #[cfg(feature = "log-c-bindings")]
+            log::info!(
+                "{}({})",
+                stringify!(aeron_image_release),
+                [concat!("image", ": ", stringify!(*mut aeron_image_t)).to_string()].join(", ")
+            );
+            let result = aeron_image_release(self.get_inner());
+            #[cfg(feature = "log-c-bindings")]
+            log::info!("  -> {:?}", result);
+            if result < 0 {
+                return Err(AeronCError::from_code(result));
+            } else {
+                return Ok(result);
+            }
+        }
+    }
+    #[inline]
+    #[doc = "Fill in a structure with the constants in use by a image."]
+    #[doc = ""]
+    #[doc = "# Parameters\n \n - `constants` structure to fill in with the constants"]
+    #[doc = " \n# Return\n 0 for success and -1 for error."]
+    #[doc = "# Safety"]
+    #[doc = "The output may contain borrowed native pointers. Do not use those pointers after the queried handle is dropped or changed. Prefer the lifetime-bound `get_constants`, `get_buffers` or `get_values` method."]
+    pub unsafe fn constants(
+        &self,
+        constants: &AeronImageConstants<impl ResourceStorage<aeron_image_constants_t>>,
+    ) -> Result<i32, AeronCError> {
+        unsafe {
+            #[cfg(feature = "log-c-bindings")]
+            log::info!(
+                "{}({})",
+                stringify!(aeron_image_constants),
+                [
+                    concat!("image", ": ", stringify!(*mut aeron_image_t)).to_string(),
+                    concat!("constants", ": ", stringify!(*mut aeron_image_constants_t)).to_string()
+                ]
+                .join(", ")
+            );
+            let result = aeron_image_constants(self.get_inner(), constants.get_inner());
+            #[cfg(feature = "log-c-bindings")]
+            log::info!("  -> {:?}", result);
+            if result < 0 {
+                return Err(AeronCError::from_code(result));
+            } else {
+                return Ok(result);
+            }
+        }
+    }
+    #[inline]
+    #[doc = "Fill in a structure with the constants in use by a image."]
+    #[doc = ""]
+    pub fn get_constants(&self) -> Result<AeronImageConstants<ScopedInline<'_, aeron_image_constants_t>>, AeronCError> {
+        let mut value = std::mem::MaybeUninit::uninit();
+        let code = unsafe { aeron_image_constants(self.get_inner(), value.as_mut_ptr()) };
+        if code < 0 {
+            return Err(AeronCError::from_code(code));
+        }
+        Ok(AeronImageConstants::from_resource(ScopedInline {
+            value: Inline::new(unsafe { value.assume_init() }),
+            _owner: std::marker::PhantomData,
+        }))
+    }
+    #[inline]
+    #[doc = "`get_constants()?.correlation_id()`. Call `get_constants()` once to read several fields"]
+    pub fn correlation_id(&self) -> Result<i64, AeronCError> {
+        Ok(self.get_constants()?.correlation_id())
+    }
+    #[inline]
+    #[doc = "`get_constants()?.join_position()`. Call `get_constants()` once to read several fields"]
+    pub fn join_position(&self) -> Result<i64, AeronCError> {
+        Ok(self.get_constants()?.join_position())
+    }
+    #[inline]
+    #[doc = "`get_constants()?.position_bits_to_shift()`. Call `get_constants()` once to read several fields"]
+    pub fn position_bits_to_shift(&self) -> Result<usize, AeronCError> {
+        Ok(self.get_constants()?.position_bits_to_shift())
+    }
+    #[inline]
+    #[doc = "`get_constants()?.term_buffer_length()`. Call `get_constants()` once to read several fields"]
+    pub fn term_buffer_length(&self) -> Result<usize, AeronCError> {
+        Ok(self.get_constants()?.term_buffer_length())
+    }
+    #[inline]
+    #[doc = "`get_constants()?.mtu_length()`. Call `get_constants()` once to read several fields"]
+    pub fn mtu_length(&self) -> Result<usize, AeronCError> {
+        Ok(self.get_constants()?.mtu_length())
+    }
+    #[inline]
+    #[doc = "`get_constants()?.session_id()`. Call `get_constants()` once to read several fields"]
+    pub fn session_id(&self) -> Result<i32, AeronCError> {
+        Ok(self.get_constants()?.session_id())
+    }
+    #[inline]
+    #[doc = "`get_constants()?.initial_term_id()`. Call `get_constants()` once to read several fields"]
+    pub fn initial_term_id(&self) -> Result<i32, AeronCError> {
+        Ok(self.get_constants()?.initial_term_id())
+    }
+    #[inline]
+    #[doc = "`get_constants()?.subscriber_position_id()`. Call `get_constants()` once to read several fields"]
+    pub fn subscriber_position_id(&self) -> Result<i32, AeronCError> {
+        Ok(self.get_constants()?.subscriber_position_id())
+    }
+    #[inline]
+    #[must_use]
+    #[doc = "Is the current consumed position at the end of the stream?"]
+    #[doc = ""]
+    #[doc = " \n# Return\n true if at the end of the stream or false if not."]
+    pub fn is_end_of_stream(&self) -> bool {
+        unsafe {
+            #[cfg(feature = "log-c-bindings")]
+            log::info!(
+                "{}({})",
+                stringify!(aeron_image_is_end_of_stream),
+                [concat!("image", ": ", stringify!(*mut aeron_image_t)).to_string()].join(", ")
+            );
+            let result = aeron_image_is_end_of_stream(self.get_inner());
+            #[cfg(feature = "log-c-bindings")]
+            log::info!("  -> {:?}", result);
+            result.into()
+        }
+    }
+    #[inline]
+    #[doc = "The position the stream reached when EOS was received from the publisher. The position will be"]
+    #[doc = " INT64_MAX until the stream ends and EOS is set."]
+    #[doc = ""]
+    #[doc = " \n# Return\n position the stream reached when EOS was received from the publisher. Or -1 for error."]
+    pub fn end_of_stream_position(&self) -> i64 {
+        unsafe {
+            #[cfg(feature = "log-c-bindings")]
+            log::info!(
+                "{}({})",
+                stringify!(aeron_image_end_of_stream_position),
+                [concat!("image", ": ", stringify!(*mut aeron_image_t)).to_string()].join(", ")
+            );
+            let result = aeron_image_end_of_stream_position(self.get_inner());
+            #[cfg(feature = "log-c-bindings")]
+            log::info!("  -> {:?}", result);
+            result.into()
+        }
+    }
+    #[inline]
+    #[doc = "Count of observed active transports within the image liveness timeout."]
+    #[doc = ""]
+    #[doc = " If the image is closed, then this is 0. This may also be 0 if no actual datagrams have arrived. IPC"]
+    #[doc = " Images also will be 0."]
+    #[doc = ""]
+    #[doc = " \n# Return\n count of active transports - 0 if Image is closed, no datagrams yet, or IPC. Or -1 for error."]
+    pub fn active_transport_count(&self) -> Result<i32, AeronCError> {
+        unsafe {
+            #[cfg(feature = "log-c-bindings")]
+            log::info!(
+                "{}({})",
+                stringify!(aeron_image_active_transport_count),
+                [concat!("image", ": ", stringify!(*mut aeron_image_t)).to_string()].join(", ")
+            );
+            let result = aeron_image_active_transport_count(self.get_inner());
+            #[cfg(feature = "log-c-bindings")]
+            log::info!("  -> {:?}", result);
+            if result < 0 {
+                return Err(AeronCError::from_code(result));
+            } else {
+                return Ok(result);
+            }
+        }
+    }
+    #[inline]
+    #[must_use]
+    #[doc = "Was the associated publication revoked?"]
+    #[doc = ""]
+    #[doc = " \n# Return\n true if the associated publication was revoked."]
+    pub fn is_publication_revoked(&self) -> bool {
+        unsafe {
+            #[cfg(feature = "log-c-bindings")]
+            log::info!(
+                "{}({})",
+                stringify!(aeron_image_is_publication_revoked),
+                [concat!("image", ": ", stringify!(*mut aeron_image_t)).to_string()].join(", ")
+            );
+            let result = aeron_image_is_publication_revoked(self.get_inner());
+            #[cfg(feature = "log-c-bindings")]
+            log::info!("  -> {:?}", result);
+            result.into()
+        }
+    }
+    #[inline]
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        unsafe {
+            #[cfg(feature = "log-c-bindings")]
+            log::info!(
+                "{}({})",
+                stringify!(aeron_image_is_closed),
+                [concat!("image", ": ", stringify!(*mut aeron_image_t)).to_string()].join(", ")
+            );
+            let result = aeron_image_is_closed(self.get_inner());
+            #[cfg(feature = "log-c-bindings")]
+            log::info!("  -> {:?}", result);
+            result.into()
+        }
     }
     #[inline(always)]
     pub fn get_inner(&self) -> *mut aeron_image_t {
@@ -23490,6 +23531,13 @@ pub struct AeronSubscription<S: ResourceStorage<aeron_subscription_t> = LiveCRes
 }
 #[doc = r" Non-owning form used in callbacks and lifetime-bound getters."]
 pub type AeronSubscriptionRef = AeronSubscription<Borrowed<aeron_subscription_t>>;
+#[doc = r" Form lent to callbacks that run on the client conductor thread, and to values"]
+#[doc = r" read from it. It has only the methods that are safe there."]
+#[doc = r""]
+#[doc = r" Why: `image_count`, `is_connected` and the image-list walks mark the newest image"]
+#[doc = r" list as seen, which lets the conductor free the list a concurrent `poll` is still"]
+#[doc = r" reading (a use-after-free in Aeron C), so this form omits them."]
+pub type AeronSubscriptionLent<'a> = AeronSubscription<Lent<'a, aeron_subscription_t>>;
 impl<S: ResourceStorage<aeron_subscription_t>> resource_sealed::Handle for AeronSubscription<S> {}
 impl<S: ResourceStorage<aeron_subscription_t>> ResourceHandle for AeronSubscription<S> {
     type Native = aeron_subscription_t;
@@ -23531,8 +23579,7 @@ impl<S: ResourceStorage<aeron_subscription_t>> core::fmt::Debug for AeronSubscri
     }
 }
 impl AeronSubscription<LiveCResource<aeron_subscription_t>> {}
-impl AeronSubscription {}
-impl<S: ResourceStorage<aeron_subscription_t>> AeronSubscription<S> {
+impl<S: OwnerThread<aeron_subscription_t>> AeronSubscription<S> {
     #[inline]
     #[doc = "Poll the images under the subscription for available message fragments."]
     #[doc = " \n"]
@@ -23884,6 +23931,36 @@ impl<S: ResourceStorage<aeron_subscription_t>> AeronSubscription<S> {
         }
     }
     #[inline]
+    #[doc = "Count of images associated to this subscription."]
+    #[doc = ""]
+    #[doc = " \n# Return\n count of count associated to this subscription or -1 for error."]
+    pub fn image_count(&self) -> Result<i32, AeronCError> {
+        unsafe {
+            #[cfg(feature = "log-c-bindings")]
+            log::info!(
+                "{}({})",
+                stringify!(aeron_subscription_image_count),
+                [concat!("subscription", ": ", stringify!(*mut aeron_subscription_t)).to_string()].join(", ")
+            );
+            let result = aeron_subscription_image_count(self.get_inner());
+            #[cfg(feature = "log-c-bindings")]
+            log::info!("  -> {:?}", result);
+            if result < 0 {
+                return Err(AeronCError::from_code(result));
+            } else {
+                return Ok(result);
+            }
+        }
+    }
+    #[doc = r" Borrow this handle without cloning its owner."]
+    #[inline(always)]
+    pub fn as_ref(&self) -> Ref<'_, Self> {
+        Ref::new(Self::from_borrowed(unsafe { Borrowed::new(self.inner.get()) }))
+    }
+}
+impl AeronSubscription {}
+impl<S: ResourceStorage<aeron_subscription_t>> AeronSubscription<S> {
+    #[inline]
     #[doc = "Fill in a structure with the constants in use by a subscription."]
     #[doc = ""]
     #[doc = "# Parameters\n \n - `constants` structure to fill in with the constants"]
@@ -23932,31 +24009,19 @@ impl<S: ResourceStorage<aeron_subscription_t>> AeronSubscription<S> {
         }))
     }
     #[inline]
+    #[doc = "`get_constants()?.registration_id()`. Call `get_constants()` once to read several fields"]
+    pub fn registration_id(&self) -> Result<i64, AeronCError> {
+        Ok(self.get_constants()?.registration_id())
+    }
+    #[inline]
+    #[doc = "`get_constants()?.stream_id()`. Call `get_constants()` once to read several fields"]
+    pub fn stream_id(&self) -> Result<i32, AeronCError> {
+        Ok(self.get_constants()?.stream_id())
+    }
+    #[inline]
     #[doc = "`get_constants()?.channel_status_indicator_id()`. Call `get_constants()` once to read several fields"]
     pub fn channel_status_indicator_id(&self) -> Result<i32, AeronCError> {
         Ok(self.get_constants()?.channel_status_indicator_id())
-    }
-    #[inline]
-    #[doc = "Count of images associated to this subscription."]
-    #[doc = ""]
-    #[doc = " \n# Return\n count of count associated to this subscription or -1 for error."]
-    pub fn image_count(&self) -> Result<i32, AeronCError> {
-        unsafe {
-            #[cfg(feature = "log-c-bindings")]
-            log::info!(
-                "{}({})",
-                stringify!(aeron_subscription_image_count),
-                [concat!("subscription", ": ", stringify!(*mut aeron_subscription_t)).to_string()].join(", ")
-            );
-            let result = aeron_subscription_image_count(self.get_inner());
-            #[cfg(feature = "log-c-bindings")]
-            log::info!("  -> {:?}", result);
-            if result < 0 {
-                return Err(AeronCError::from_code(result));
-            } else {
-                return Ok(result);
-            }
-        }
     }
     #[inline]
     #[doc = "Retain the given image for access in the application."]
@@ -24253,11 +24318,6 @@ impl<S: ResourceStorage<aeron_subscription_t>> AeronSubscription<S> {
         };
         vec.truncate(len);
         result
-    }
-    #[doc = r" Borrow this handle without cloning its owner."]
-    #[inline(always)]
-    pub fn as_ref(&self) -> Ref<'_, Self> {
-        Ref::new(Self::from_borrowed(unsafe { Borrowed::new(self.inner.get()) }))
     }
     #[inline(always)]
     pub fn get_inner(&self) -> *mut aeron_subscription_t {
@@ -25844,9 +25904,10 @@ impl<S: ResourceStorage<aeron_t>> Aeron<S> {
     #[doc = ""]
     #[doc = " \n# Return\n 0 for success and -1 for error."]
     pub fn start(&self) -> Result<i32, AeronCError> {
-        let __owner = self.inner.as_owned().ok_or_else(|| {
-            AeronCError::with_message(-1, "manual conductor operations require an owning client handle")
-        })?;
+        let __owner = self
+            .inner
+            .as_owned()
+            .ok_or_else(|| AeronCError::with_message(-1, "starting requires the owning handle"))?;
         if __owner.started.load(std::sync::atomic::Ordering::Acquire) {
             return Ok(0);
         }
@@ -25902,6 +25963,8 @@ impl<S: ResourceStorage<aeron_t>> Aeron<S> {
     #[doc = "Call the Conductor Idle Strategy."]
     #[doc = ""]
     #[doc = "# Parameters\n \n - `work_count` to pass to idle strategy."]
+    #[doc = ""]
+    #[doc = "Call this only when your application owns the main loop: the client in agent-invoker mode, or a driver started with `start(true)`, from the one thread that runs the loop. Calling it while the conductor thread runs is misuse that races the conductor and is undefined behaviour in the C library. This safe signature does not check it. For a driver, `AeronDriver::start(false)` followed by `main_do_work()` on one thread runs the conductor on two threads at once, which corrupts its state. For the client, `main_idle_strategy` from another thread in the default (background conductor) mode races the conductor's idle-strategy state: formally undefined behaviour, in practice wrong idle timing."]
     pub fn main_idle_strategy(&self, work_count: ::std::os::raw::c_int) -> () {
         unsafe {
             #[cfg(feature = "log-c-bindings")]
@@ -28604,6 +28667,34 @@ impl AeronUri {
             #[cfg(feature = "log-c-bindings")]
             log::info!("  -> {:?}", result);
             result.into()
+        }
+    }
+    #[inline]
+    #[doc = "# Safety"]
+    #[doc = "Raw pointer arguments must have the size, alignment, initialization and lifetime required by the native function. Writable pointers require exclusive access. Keep any retained pointers valid until native cleanup."]
+    pub unsafe fn parse_decimal(
+        value_str: &std::ffi::CStr,
+        value: *mut ::std::os::raw::c_longlong,
+    ) -> Result<i32, AeronCError> {
+        unsafe {
+            #[cfg(feature = "log-c-bindings")]
+            log::info!(
+                "{}({})",
+                stringify!(aeron_uri_parse_decimal),
+                [
+                    concat!("value_str", ": ", stringify!(*const ::std::os::raw::c_char)).to_string(),
+                    concat!("value", ": ", stringify!(*mut ::std::os::raw::c_longlong)).to_string()
+                ]
+                .join(", ")
+            );
+            let result = aeron_uri_parse_decimal(value_str.as_ptr(), value.into());
+            #[cfg(feature = "log-c-bindings")]
+            log::info!("  -> {:?}", result);
+            if result < 0 {
+                return Err(AeronCError::from_code(result));
+            } else {
+                return Ok(result);
+            }
         }
     }
 }
@@ -31939,16 +32030,16 @@ unsafe extern "C" fn aeron_on_new_subscription_t_callback_for_once_closure_catch
 pub trait AeronAvailableImageCallback {
     fn handle_aeron_on_available_image(
         &mut self,
-        subscription: &AeronSubscription<Borrowed<aeron_subscription_t>>,
-        image: &AeronImage<Borrowed<aeron_image_t>>,
+        subscription: &AeronSubscription<Lent<'_, aeron_subscription_t>>,
+        image: &AeronImage<Lent<'_, aeron_image_t>>,
     ) -> ();
 }
 pub struct AeronAvailableImageLogger;
 impl AeronAvailableImageCallback for AeronAvailableImageLogger {
     fn handle_aeron_on_available_image(
         &mut self,
-        subscription: &AeronSubscription<Borrowed<aeron_subscription_t>>,
-        image: &AeronImage<Borrowed<aeron_image_t>>,
+        subscription: &AeronSubscription<Lent<'_, aeron_subscription_t>>,
+        image: &AeronImage<Lent<'_, aeron_image_t>>,
     ) -> () {
         log::info!(
             "{}({}\n)",
@@ -31965,14 +32056,14 @@ impl AeronAvailableImageCallback for AeronAvailableImageLogger {
 #[doc = r" Any closure with the matching signature can be a callback."]
 #[doc = r" Retained-callback methods allocate it in a [`SharedHandler`]."]
 #[doc = r" The registering resource keeps that handler alive."]
-impl<F: FnMut(&AeronSubscription<Borrowed<aeron_subscription_t>>, &AeronImage<Borrowed<aeron_image_t>>) -> ()>
+impl<F: FnMut(&AeronSubscription<Lent<'_, aeron_subscription_t>>, &AeronImage<Lent<'_, aeron_image_t>>) -> ()>
     AeronAvailableImageCallback for F
 {
     #[inline]
     fn handle_aeron_on_available_image(
         &mut self,
-        subscription: &AeronSubscription<Borrowed<aeron_subscription_t>>,
-        image: &AeronImage<Borrowed<aeron_image_t>>,
+        subscription: &AeronSubscription<Lent<'_, aeron_subscription_t>>,
+        image: &AeronImage<Lent<'_, aeron_image_t>>,
     ) -> () {
         self(subscription, image)
     }
@@ -31982,8 +32073,8 @@ impl<T: AeronAvailableImageCallback, P: CallbackPolicy> AeronAvailableImageCallb
     #[inline]
     fn handle_aeron_on_available_image(
         &mut self,
-        subscription: &AeronSubscription<Borrowed<aeron_subscription_t>>,
-        image: &AeronImage<Borrowed<aeron_image_t>>,
+        subscription: &AeronSubscription<Lent<'_, aeron_subscription_t>>,
+        image: &AeronImage<Lent<'_, aeron_image_t>>,
     ) -> () {
         let mut inner = self.lock();
         inner.handle_aeron_on_available_image(subscription, image)
@@ -32006,8 +32097,8 @@ pub struct AeronAvailableImageSlot {
         std::sync::Mutex<
             Box<
                 dyn FnMut(
-                        &AeronSubscription<Borrowed<aeron_subscription_t>>,
-                        &AeronImage<Borrowed<aeron_image_t>>,
+                        &AeronSubscription<Lent<'_, aeron_subscription_t>>,
+                        &AeronImage<Lent<'_, aeron_image_t>>,
                     ) -> ()
                     + Send,
             >,
@@ -32026,7 +32117,7 @@ impl AeronAvailableImageSlot {
     #[doc = r" Replaces the callback. Calls already using it can finish."]
     pub fn set<F>(&self, callback: F)
     where
-        F: FnMut(&AeronSubscription<Borrowed<aeron_subscription_t>>, &AeronImage<Borrowed<aeron_image_t>>) -> ()
+        F: FnMut(&AeronSubscription<Lent<'_, aeron_subscription_t>>, &AeronImage<Lent<'_, aeron_image_t>>) -> ()
             + Send
             + 'static,
     {
@@ -32046,8 +32137,8 @@ impl Default for AeronAvailableImageSlot {
 impl AeronAvailableImageCallback for AeronAvailableImageSlot {
     fn handle_aeron_on_available_image(
         &mut self,
-        subscription: &AeronSubscription<Borrowed<aeron_subscription_t>>,
-        image: &AeronImage<Borrowed<aeron_image_t>>,
+        subscription: &AeronSubscription<Lent<'_, aeron_subscription_t>>,
+        image: &AeronImage<Lent<'_, aeron_image_t>>,
     ) -> () {
         self.callback
             .with(|callback| {
@@ -32060,8 +32151,8 @@ impl AeronAvailableImageCallback for AeronAvailableImageSlot {
 impl AeronAvailableImageCallback for NoHandler {
     fn handle_aeron_on_available_image(
         &mut self,
-        subscription: &AeronSubscription<Borrowed<aeron_subscription_t>>,
-        image: &AeronImage<Borrowed<aeron_image_t>>,
+        subscription: &AeronSubscription<Lent<'_, aeron_subscription_t>>,
+        image: &AeronImage<Lent<'_, aeron_image_t>>,
     ) -> () {
         unreachable!("NoHandler is a None sentinel; its callback must never be invoked")
     }
@@ -32104,8 +32195,8 @@ unsafe extern "C" fn aeron_on_available_image_t_callback<F: AeronAvailableImageC
         let mut state = unsafe { Handler::<F, P>::lock_raw(clientd) };
         let closure: &mut F = &mut *state;
         closure.handle_aeron_on_available_image(
-            &unsafe { AeronSubscription::from_ptr(subscription as *mut _) },
-            &unsafe { AeronImage::from_ptr(image as *mut _) },
+            &AeronSubscription::from_resource(unsafe { Lent::new(subscription as *mut _) }),
+            &AeronImage::from_resource(unsafe { Lent::new(image as *mut _) }),
         )
     })
 }
@@ -32147,8 +32238,8 @@ unsafe extern "C" fn aeron_on_available_image_t_callback_catch<F: AeronAvailable
         let mut state = unsafe { Handler::<F, P>::lock_raw(clientd) };
         let closure: &mut F = &mut *state;
         closure.handle_aeron_on_available_image(
-            &unsafe { AeronSubscription::from_ptr(subscription as *mut _) },
-            &unsafe { AeronImage::from_ptr(image as *mut _) },
+            &AeronSubscription::from_resource(unsafe { Lent::new(subscription as *mut _) }),
+            &AeronImage::from_resource(unsafe { Lent::new(image as *mut _) }),
         )
     })
 }
@@ -32163,7 +32254,7 @@ unsafe extern "C" fn aeron_on_available_image_t_callback_catch<F: AeronAvailable
 #[doc = r" No `lock()`, `RefCell`, mutex or reference count. `poll`, `poll_fn` and"]
 #[doc = r" other `_fn` methods use this form"]
 unsafe extern "C" fn aeron_on_available_image_t_callback_for_once_closure_catch<
-    F: FnMut(&AeronSubscription<Borrowed<aeron_subscription_t>>, &AeronImage<Borrowed<aeron_image_t>>) -> (),
+    F: FnMut(&AeronSubscription<Lent<'_, aeron_subscription_t>>, &AeronImage<Lent<'_, aeron_image_t>>) -> (),
 >(
     clientd: *mut ::std::os::raw::c_void,
     subscription: *mut aeron_subscription_t,
@@ -32194,8 +32285,8 @@ unsafe extern "C" fn aeron_on_available_image_t_callback_for_once_closure_catch<
         }
         let closure: &mut F = unsafe { &mut *(clientd as *mut F) };
         closure(
-            &unsafe { AeronSubscription::from_ptr(subscription as *mut _) },
-            &unsafe { AeronImage::from_ptr(image as *mut _) },
+            &AeronSubscription::from_resource(unsafe { Lent::new(subscription as *mut _) }),
+            &AeronImage::from_resource(unsafe { Lent::new(image as *mut _) }),
         )
     })
 }
@@ -32211,16 +32302,16 @@ unsafe extern "C" fn aeron_on_available_image_t_callback_for_once_closure_catch<
 pub trait AeronUnavailableImageCallback {
     fn handle_aeron_on_unavailable_image(
         &mut self,
-        subscription: &AeronSubscription<Borrowed<aeron_subscription_t>>,
-        image: &AeronImage<Borrowed<aeron_image_t>>,
+        subscription: &AeronSubscription<Lent<'_, aeron_subscription_t>>,
+        image: &AeronImage<Lent<'_, aeron_image_t>>,
     ) -> ();
 }
 pub struct AeronUnavailableImageLogger;
 impl AeronUnavailableImageCallback for AeronUnavailableImageLogger {
     fn handle_aeron_on_unavailable_image(
         &mut self,
-        subscription: &AeronSubscription<Borrowed<aeron_subscription_t>>,
-        image: &AeronImage<Borrowed<aeron_image_t>>,
+        subscription: &AeronSubscription<Lent<'_, aeron_subscription_t>>,
+        image: &AeronImage<Lent<'_, aeron_image_t>>,
     ) -> () {
         log::info!(
             "{}({}\n)",
@@ -32237,14 +32328,14 @@ impl AeronUnavailableImageCallback for AeronUnavailableImageLogger {
 #[doc = r" Any closure with the matching signature can be a callback."]
 #[doc = r" Retained-callback methods allocate it in a [`SharedHandler`]."]
 #[doc = r" The registering resource keeps that handler alive."]
-impl<F: FnMut(&AeronSubscription<Borrowed<aeron_subscription_t>>, &AeronImage<Borrowed<aeron_image_t>>) -> ()>
+impl<F: FnMut(&AeronSubscription<Lent<'_, aeron_subscription_t>>, &AeronImage<Lent<'_, aeron_image_t>>) -> ()>
     AeronUnavailableImageCallback for F
 {
     #[inline]
     fn handle_aeron_on_unavailable_image(
         &mut self,
-        subscription: &AeronSubscription<Borrowed<aeron_subscription_t>>,
-        image: &AeronImage<Borrowed<aeron_image_t>>,
+        subscription: &AeronSubscription<Lent<'_, aeron_subscription_t>>,
+        image: &AeronImage<Lent<'_, aeron_image_t>>,
     ) -> () {
         self(subscription, image)
     }
@@ -32254,8 +32345,8 @@ impl<T: AeronUnavailableImageCallback, P: CallbackPolicy> AeronUnavailableImageC
     #[inline]
     fn handle_aeron_on_unavailable_image(
         &mut self,
-        subscription: &AeronSubscription<Borrowed<aeron_subscription_t>>,
-        image: &AeronImage<Borrowed<aeron_image_t>>,
+        subscription: &AeronSubscription<Lent<'_, aeron_subscription_t>>,
+        image: &AeronImage<Lent<'_, aeron_image_t>>,
     ) -> () {
         let mut inner = self.lock();
         inner.handle_aeron_on_unavailable_image(subscription, image)
@@ -32278,8 +32369,8 @@ pub struct AeronUnavailableImageSlot {
         std::sync::Mutex<
             Box<
                 dyn FnMut(
-                        &AeronSubscription<Borrowed<aeron_subscription_t>>,
-                        &AeronImage<Borrowed<aeron_image_t>>,
+                        &AeronSubscription<Lent<'_, aeron_subscription_t>>,
+                        &AeronImage<Lent<'_, aeron_image_t>>,
                     ) -> ()
                     + Send,
             >,
@@ -32298,7 +32389,7 @@ impl AeronUnavailableImageSlot {
     #[doc = r" Replaces the callback. Calls already using it can finish."]
     pub fn set<F>(&self, callback: F)
     where
-        F: FnMut(&AeronSubscription<Borrowed<aeron_subscription_t>>, &AeronImage<Borrowed<aeron_image_t>>) -> ()
+        F: FnMut(&AeronSubscription<Lent<'_, aeron_subscription_t>>, &AeronImage<Lent<'_, aeron_image_t>>) -> ()
             + Send
             + 'static,
     {
@@ -32318,8 +32409,8 @@ impl Default for AeronUnavailableImageSlot {
 impl AeronUnavailableImageCallback for AeronUnavailableImageSlot {
     fn handle_aeron_on_unavailable_image(
         &mut self,
-        subscription: &AeronSubscription<Borrowed<aeron_subscription_t>>,
-        image: &AeronImage<Borrowed<aeron_image_t>>,
+        subscription: &AeronSubscription<Lent<'_, aeron_subscription_t>>,
+        image: &AeronImage<Lent<'_, aeron_image_t>>,
     ) -> () {
         self.callback
             .with(|callback| {
@@ -32332,8 +32423,8 @@ impl AeronUnavailableImageCallback for AeronUnavailableImageSlot {
 impl AeronUnavailableImageCallback for NoHandler {
     fn handle_aeron_on_unavailable_image(
         &mut self,
-        subscription: &AeronSubscription<Borrowed<aeron_subscription_t>>,
-        image: &AeronImage<Borrowed<aeron_image_t>>,
+        subscription: &AeronSubscription<Lent<'_, aeron_subscription_t>>,
+        image: &AeronImage<Lent<'_, aeron_image_t>>,
     ) -> () {
         unreachable!("NoHandler is a None sentinel; its callback must never be invoked")
     }
@@ -32377,8 +32468,8 @@ unsafe extern "C" fn aeron_on_unavailable_image_t_callback<F: AeronUnavailableIm
         let mut state = unsafe { Handler::<F, P>::lock_raw(clientd) };
         let closure: &mut F = &mut *state;
         closure.handle_aeron_on_unavailable_image(
-            &unsafe { AeronSubscription::from_ptr(subscription as *mut _) },
-            &unsafe { AeronImage::from_ptr(image as *mut _) },
+            &AeronSubscription::from_resource(unsafe { Lent::new(subscription as *mut _) }),
+            &AeronImage::from_resource(unsafe { Lent::new(image as *mut _) }),
         )
     })
 }
@@ -32424,8 +32515,8 @@ unsafe extern "C" fn aeron_on_unavailable_image_t_callback_catch<
         let mut state = unsafe { Handler::<F, P>::lock_raw(clientd) };
         let closure: &mut F = &mut *state;
         closure.handle_aeron_on_unavailable_image(
-            &unsafe { AeronSubscription::from_ptr(subscription as *mut _) },
-            &unsafe { AeronImage::from_ptr(image as *mut _) },
+            &AeronSubscription::from_resource(unsafe { Lent::new(subscription as *mut _) }),
+            &AeronImage::from_resource(unsafe { Lent::new(image as *mut _) }),
         )
     })
 }
@@ -32441,7 +32532,7 @@ unsafe extern "C" fn aeron_on_unavailable_image_t_callback_catch<
 #[doc = r" No `lock()`, `RefCell`, mutex or reference count. `poll`, `poll_fn` and"]
 #[doc = r" other `_fn` methods use this form"]
 unsafe extern "C" fn aeron_on_unavailable_image_t_callback_for_once_closure_catch<
-    F: FnMut(&AeronSubscription<Borrowed<aeron_subscription_t>>, &AeronImage<Borrowed<aeron_image_t>>) -> (),
+    F: FnMut(&AeronSubscription<Lent<'_, aeron_subscription_t>>, &AeronImage<Lent<'_, aeron_image_t>>) -> (),
 >(
     clientd: *mut ::std::os::raw::c_void,
     subscription: *mut aeron_subscription_t,
@@ -32472,8 +32563,8 @@ unsafe extern "C" fn aeron_on_unavailable_image_t_callback_for_once_closure_catc
         }
         let closure: &mut F = unsafe { &mut *(clientd as *mut F) };
         closure(
-            &unsafe { AeronSubscription::from_ptr(subscription as *mut _) },
-            &unsafe { AeronImage::from_ptr(image as *mut _) },
+            &AeronSubscription::from_resource(unsafe { Lent::new(subscription as *mut _) }),
+            &AeronImage::from_resource(unsafe { Lent::new(image as *mut _) }),
         )
     })
 }

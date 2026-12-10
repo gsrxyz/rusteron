@@ -10,8 +10,8 @@ pub const RUST_FILES: [&str; 3] = ["bindings.rs", "aeron.rs", "aeron_custom.rs"]
 pub const BINDINGS_DIR: &str = "rust-bindings";
 const METADATA_FILE: &str = "bindings-target.txt";
 
-fn metadata(target: &str, version: &str) -> String {
-    format!("{target}\n{version}\n")
+fn metadata(target: &str, version: &str, aeron_version: &str) -> String {
+    format!("{target}\n{version}\n{aeron_version}\n")
 }
 
 fn require_file(path: &Path) -> io::Result<()> {
@@ -74,24 +74,39 @@ pub fn prepare_bindings(
     fs::write(destination.join("aeron_custom.rs"), custom_code)
 }
 
-/// Copy generated bindings into the bundle and record the target and crate version.
-pub fn publish_bindings(out_dir: &Path, bundle: &Path, target: &str, version: &str) -> io::Result<()> {
+/// Copy generated bindings into the bundle and record the target, crate version and Aeron version.
+pub fn publish_bindings(
+    out_dir: &Path,
+    bundle: &Path,
+    target: &str,
+    version: &str,
+    aeron_version: &str,
+) -> io::Result<()> {
     copy_bindings(out_dir, &bundle.join(BINDINGS_DIR))?;
     match fs::remove_dir_all(bundle.join("docs-rs")) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    fs::write(bundle.join(METADATA_FILE), metadata(target, version))
+    fs::write(bundle.join(METADATA_FILE), metadata(target, version, aeron_version))
 }
 
-/// Reject bundles with missing or empty files or a different target or crate version.
-pub fn validate_bundle(bundle: &Path, target: &str, version: &str, libraries: &[String]) -> io::Result<()> {
-    if fs::read_to_string(bundle.join(METADATA_FILE))? != metadata(target, version) {
+/// Reject bundles with missing or empty files or a different target, crate version or Aeron version.
+pub fn validate_bundle(
+    bundle: &Path,
+    target: &str,
+    version: &str,
+    aeron_version: &str,
+    libraries: &[String],
+) -> io::Result<()> {
+    // `unknown` means the Aeron version could not be read, so no bundle can be proven to match.
+    if aeron_version == "unknown"
+        || fs::read_to_string(bundle.join(METADATA_FILE))? != metadata(target, version, aeron_version)
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "Bindings in {} do not match target {target} and version {version}",
+                "Bindings in {} do not match target {target}, version {version} and Aeron {aeron_version}",
                 bundle.display()
             ),
         ));
@@ -110,6 +125,8 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const AERON: &str = "1.54.4";
 
     struct TestDir(PathBuf);
 
@@ -132,7 +149,7 @@ mod tests {
                 fs::write(source.join(file), format!("// {target}: {file}\n")).unwrap();
             }
             let bundle = self.0.join(target);
-            publish_bindings(&source, &bundle, target, "0.2.20").unwrap();
+            publish_bindings(&source, &bundle, target, "0.2.20", AERON).unwrap();
             fs::write(bundle.join("libaeron_static.a"), b"native library").unwrap();
             bundle
         }
@@ -157,7 +174,7 @@ mod tests {
             "aarch64-apple-darwin",
         ] {
             let bundle = temp.bundle(target);
-            validate_bundle(&bundle, target, "0.2.20", &libraries()).unwrap();
+            validate_bundle(&bundle, target, "0.2.20", AERON, &libraries()).unwrap();
             let output = temp.0.join(format!("consumer-{target}"));
             assert!(!bundle.join("docs-rs").exists());
             copy_bindings(&bundle.join(BINDINGS_DIR), &output).unwrap();
@@ -222,15 +239,39 @@ mod tests {
             ("x86_64-unknown-linux-gnu", "0.2.20"),
             ("aarch64-unknown-linux-gnu", "0.2.19"),
         ] {
-            assert!(validate_bundle(&bundle, target, version, &libraries()).is_err());
+            assert!(validate_bundle(&bundle, target, version, AERON, &libraries()).is_err());
         }
+    }
+
+    /// A cached bundle built against another Aeron version has other C headers and libraries,
+    /// so it must not be linked: the build falls back to a source build
+    #[test]
+    fn rejects_a_bundle_built_for_another_aeron_version() {
+        let temp = TestDir::new();
+        let target = "aarch64-unknown-linux-gnu";
+        let bundle = temp.bundle(target);
+        validate_bundle(&bundle, target, "0.2.20", AERON, &libraries()).unwrap();
+        assert!(validate_bundle(&bundle, target, "0.2.20", "1.54.3", &libraries()).is_err());
+        // a bundle from before the Aeron version was recorded has only two lines
+        fs::write(bundle.join(METADATA_FILE), format!("{target}\n0.2.20\n")).unwrap();
+        assert!(validate_bundle(&bundle, target, "0.2.20", AERON, &libraries()).is_err());
+    }
+
+    /// A missing `aeron/version.txt` reads as `unknown`; two unknowns must not count as a match.
+    #[test]
+    fn rejects_a_bundle_when_the_aeron_version_is_unknown() {
+        let temp = TestDir::new();
+        let target = "aarch64-unknown-linux-gnu";
+        let bundle = temp.bundle(target);
+        fs::write(bundle.join(METADATA_FILE), format!("{target}\n0.2.20\nunknown\n")).unwrap();
+        assert!(validate_bundle(&bundle, target, "0.2.20", "unknown", &libraries()).is_err());
     }
 
     #[test]
     fn rejects_native_only_legacy_artifacts() {
         let temp = TestDir::new();
         fs::write(temp.0.join("libaeron_static.a"), b"native library").unwrap();
-        assert!(validate_bundle(&temp.0, "x86_64-unknown-linux-gnu", "0.2.20", &libraries()).is_err());
+        assert!(validate_bundle(&temp.0, "x86_64-unknown-linux-gnu", "0.2.20", AERON, &libraries()).is_err());
     }
 
     #[test]
@@ -239,10 +280,10 @@ mod tests {
         let target = "aarch64-unknown-linux-gnu";
         let bundle = temp.bundle(target);
         fs::rename(bundle.join(BINDINGS_DIR), bundle.join("docs-rs")).unwrap();
-        assert!(validate_bundle(&bundle, target, "0.2.20", &libraries()).is_err());
+        assert!(validate_bundle(&bundle, target, "0.2.20", AERON, &libraries()).is_err());
         let bundle = temp.bundle(target);
         assert!(!bundle.join("docs-rs").exists());
-        validate_bundle(&bundle, target, "0.2.20", &libraries()).unwrap();
+        validate_bundle(&bundle, target, "0.2.20", AERON, &libraries()).unwrap();
     }
 
     #[test]
@@ -251,9 +292,9 @@ mod tests {
         let target = "aarch64-unknown-linux-gnu";
         let bundle = temp.bundle(target);
         fs::remove_file(bundle.join(BINDINGS_DIR).join("aeron.rs")).unwrap();
-        assert!(validate_bundle(&bundle, target, "0.2.20", &libraries()).is_err());
+        assert!(validate_bundle(&bundle, target, "0.2.20", AERON, &libraries()).is_err());
         let bundle = temp.bundle(target);
         fs::write(bundle.join("libaeron_static.a"), b"").unwrap();
-        assert!(validate_bundle(&bundle, target, "0.2.20", &libraries()).is_err());
+        assert!(validate_bundle(&bundle, target, "0.2.20", AERON, &libraries()).is_err());
     }
 }

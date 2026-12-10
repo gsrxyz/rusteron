@@ -26,13 +26,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     aeron.start()?;
 
     // the image passed here is valid only during the call; retain one from the subscription
-    let on_available = SharedHandler::new_shared(|_sub: &AeronSubscriptionRef, image: &AeronImageRef| {
+    let on_available = SharedHandler::new_shared(|_sub: &AeronSubscriptionLent<'_>, image: &AeronImageLent<'_>| {
         if let Ok(constants) = image.get_constants() {
             println!(">> image available: session {}", constants.session_id());
         }
     });
-    let on_unavailable = SharedHandler::new_shared(|_sub: &AeronSubscriptionRef, image: &AeronImageRef| {
-        println!("<< image unavailable at position {}", image.position());
+    // callbacks run on the conductor thread: a lent image offers constants and status, not polls
+    let on_unavailable = SharedHandler::new_shared(|_sub: &AeronSubscriptionLent<'_>, image: &AeronImageLent<'_>| {
+        println!("<< image unavailable, end of stream: {}", image.is_end_of_stream());
     });
     let subscription = aeron
         .async_add_subscription(AERON_IPC_STREAM, STREAM_ID, Some(&on_available), Some(&on_unavailable))?

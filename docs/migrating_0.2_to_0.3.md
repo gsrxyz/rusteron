@@ -4,6 +4,27 @@
 still call the native functions directly. Most changes affect setup, callbacks,
 explicit type annotations and low-level FFI access.
 
+## Changes in 0.3.7
+
+| Change | Why, and what to do |
+| --- | --- |
+| `AeronBufferClaim::commit`, `abort`, `data`, `frame_header_mut` need `unsafe` | The raw claim keeps neither the publication nor its client alive. Use `try_claim_owned`, which stays safe |
+| `AeronContext::set_use_conductor_agent_invoker` needs `unsafe` | Aeron C does not synchronise invoker mode with the client conductor. Make every call that reaches the conductor from one thread |
+| `AeronImage::release` and every wrapped native `_release` need `unsafe` | They free a native object that other handles may still share |
+| `AeronCountersReader::foreach_metadata` and `foreach_metadata_fn` need `unsafe` | C walks the buffer in 512-byte records without checking that a whole record fits, and trusts each `label_length` |
+| `AeronArchiveReplayMerge::new` needs `unsafe` | Any use of its subscription on another thread meanwhile (a poll, `image_count`, `is_connected` or an image lookup) lets the conductor free an image the merge reads. Poll only through the merge |
+| `AeronDriver::conductor`, `sender`, `receiver`, `native_resource_agent`, `runners` and the `AeronDriverContext` getters that return driver internals need `unsafe` | They return pointers into the live driver. Neither type converts into its C struct by value, and `Debug` no longer prints them |
+| A second `AeronDriver::start` returns an error | Aeron C would start the conductor thread under a manual main loop |
+| `AeronCnc::read` lends `&AeronCncRef` | It was `&mut AeronCncRef` |
+| Image callbacks get `&AeronSubscriptionLent<'_>` and `&AeronImageLent<'_>` | They run on the conductor thread and cannot poll, read `position`, `reject` or walk the image list |
+| `AeronImageConstants::subscription()` returns a lent handle | It was `Ref<'_, AeronSubscription>`. The lent handle has the same limits as the one an image callback gets |
+| `AeronDriverUriPublicationParams::new` takes one more argument, `is_session_id_tagged: bool` | Aeron 1.54.4 added the field to the C struct. It is true for a `session-id=tag:` channel, so pass `false` otherwise |
+| `AeronPublicationImage::mapped_bytes_counter()` is gone | Aeron 1.54.4 removed the field from the C struct |
+| `AeronNetworkPublication::conductor_fields_pad()` returns `[u8; 104]`, not `[u8; 112]` | Aeron 1.54.4 added a `flow_control_channel` field to the C struct, which shrinks the padding |
+| Polls, `as_ref` and the image list methods need `OwnerThread` storage | Use an owned or borrowed handle, not a lent one |
+| `main_do_work` and `main_idle_strategy` stay safe and unchecked | Call them only when your application owns the main loop: `AeronDriver` after `start(true)`, the client in agent-invoker mode, always from one thread |
+| A claim from `try_claim_owned` must finish promptly | Held longer than the driver's unblock timeout (15 s by default) while the same thread keeps publishing, it can be padded and a later claim can cover the same bytes |
+
 ## Upgrade checklist
 
 | Check existing code for | Change for 0.3 |
@@ -15,7 +36,7 @@ explicit type annotations and low-level FFI access.
 | Function arguments annotated as the default owning wrapper | Add a storage parameter if the function should also accept borrowed views |
 | Cloning an Archive context or native assembler | Keep one owner. Borrow it, or share a newly created context through `Rc` during setup |
 | Cloning a subscription | Keep one owner and move it to the thread that polls it |
-| `AeronArchiveReplayMerge::new(&subscription, &archive, ...)` | Pass `archive` by value. Pass `archive.clone()` if you use the archive after the merge, and leave it idle until the merge drops |
+| `AeronArchiveReplayMerge::new(&subscription, &archive, ...)` | Now `unsafe`. Pass `archive` by value. Pass `archive.clone()` if you use the archive after the merge, and leave it idle until the merge drops. Poll the subscription only through the merge |
 | Cloning a recording descriptor poller | Keep one mutable owner. `poll()` takes `&mut self` and needs a consumer installed by `reset()` |
 | `close()` or `delete()` followed by reuse | These consume the owning handle. Use another owning clone if supported |
 | `From<*mut T>`, `From<native_struct>` or implicit native struct `Deref` | Use the documented unsafe constructors or explicit field getters |
@@ -228,6 +249,18 @@ assert_eq!(owning_id, client_id(&borrowed));
 # }
 ```
 
+A generic helper that polls a subscription or image, or reads its position, bounds
+the storage with `OwnerThread` instead, which leaves out the handles lent to image
+callbacks:
+
+```rust
+use rusteron_archive::{AeronSubscription, OwnerThread, bindings::aeron_subscription_t};
+
+fn drain<S: OwnerThread<aeron_subscription_t>>(subscription: &AeronSubscription<S>) -> i32 {
+    subscription.poll_fn(|_, _| {}, 10).unwrap_or(0)
+}
+```
+
 Add `S: Clone` if the function clones its handle. Borrowed and inline storage
 cannot meet that bound. Constructors and cleanup methods stay on the owning type.
 
@@ -355,10 +388,14 @@ polls it. A retained image from
 [thread safety](thread-safety.md#native-contracts-and-wrapper-traits).
 
 Configure contexts before native initialization. Later setters return an error,
-or panic if the signature has no error result. Client manual conductor methods
-`main_do_work()` and `main_idle_strategy()` remain safe, but in agent-invoker mode
-they must not overlap with registration or cleanup. See
+or panic if the signature has no error result. Enabling the agent invoker is `unsafe`:
+in agent-invoker mode, `main_do_work()` must not overlap with registration or cleanup,
+which `Aeron: Sync` cannot check. See
 [client agent invoker](thread-safety.md#client-agent-invoker).
+`main_idle_strategy()` and `AeronDriver::main_do_work()` are safe, but call them only
+when your application owns the main loop (agent-invoker mode, or a driver after
+`start(true)`, from the thread that runs the loop): otherwise they race the conductor,
+which is undefined behaviour in the C library that the signature does not check.
 
 To share a client or regular publication, put it in an `Arc` or clone it. See
 [sharing across threads](client-guide.md#sharing-across-threads) for an example
@@ -583,8 +620,10 @@ println!("received {bytes} bytes");
 With a fixed-callback `FragmentAssembler`, `handler()` and `handler_mut()` expose
 the callback between polls.
 
-Callback wrapper types now reflect borrowing. Image callbacks and `for_each_image`
-use `&AeronImageRef`, and headers use `&AeronHeader`. Update explicit callback
+Callback wrapper types now reflect borrowing. `for_each_image` uses
+`&AeronImageRef`, and headers use `&AeronHeader`. Image callbacks run on the
+conductor thread and get `&AeronSubscriptionLent<'_>` and `&AeronImageLent<'_>`,
+which offer constants and status reads but no polls. Update explicit callback
 signatures and copy any fields you need after the callback returns.
 
 Registered handlers stay alive until native cleanup. Archive connections keep the
@@ -595,7 +634,9 @@ See [callback ownership](archive-guide.md#why-replaced-handlers-stay-alive) and
 
 ## Buffer claims and query results
 
-Prefer `try_claim_owned()` for publishing:
+Prefer `try_claim_owned()` for publishing. The driver reclaims a claim left unfinished past
+its publication unblock timeout (15 s by default) as padding, and that deadline is not
+enforced, so finish the claim promptly:
 
 ```rust,no_run
 use rusteron_archive::*;
@@ -635,8 +676,9 @@ unfinished. `data()` needs mutable access, so mutable slices cannot overlap. The
 lifetime adds no runtime cost.
 
 The low-level `AeronBufferClaim` API needs `unsafe` to construct claims from
-external buffers. `data()`, `commit()` and `abort()` are safe. As in Aeron Java
-and C++, the bytes stay valid only until the claim is committed or aborted. The same applies to
+external buffers. `data()`, `frame_header_mut()`, `commit()` and `abort()` are
+`unsafe` too: the claim keeps neither the term buffer nor its client alive. As in
+Aeron Java and C++, the bytes stay valid only until the claim is committed or aborted. The same applies to
 pointer-bearing wrappers such as `AeronMappedBuffer`. An unsafe constructor does
 not extend the backing buffer's lifetime.
 

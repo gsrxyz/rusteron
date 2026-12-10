@@ -472,7 +472,24 @@ impl AeronArchiveReplayMerge {
     /// merge is waiting for and stall it until `merge_progress_timeout_ms`. Pass
     /// `archive.clone()` only if you need the archive afterwards, and leave it unused until
     /// the merge is dropped
-    pub fn new(
+    ///
+    /// Do not poll the subscription from inside a merge poll: that delivers fragments twice
+    ///
+    /// # Safety
+    /// Why this is `unsafe`: the merge keeps a raw pointer to the subscription and drives its
+    /// image list from the merge's own poll (its catch-up moves the list on and drops images
+    /// it has passed). The subscription is `Send` and no borrow ties it to the merge, so safe
+    /// code can move it to another thread while the merge lives. Any use of the subscription
+    /// there, a poll, `image_count`, `is_connected`, `image_at_index`, `image_by_session_id`
+    /// or `for_each_image`, then races the merge on the image list or position, or reads an
+    /// image the client conductor has freed and unmapped (a use-after-free).
+    ///
+    /// The caller must, until the merge drops: use the subscription only on the merge's
+    /// thread, never while the merge is inside a poll, and not poll the merge on another
+    /// thread (the merge is `!Send`, so that needs a further `unsafe`). The merge keeps the
+    /// native subscription and archive open, so it cannot outlive them, but the caller must
+    /// keep the subscription handle itself alive and in place on this thread meanwhile
+    pub unsafe fn new(
         subscription: &AeronSubscription,
         archive: AeronArchive,
         replay_channel: &std::ffi::CStr,

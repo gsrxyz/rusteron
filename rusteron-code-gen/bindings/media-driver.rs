@@ -3756,6 +3756,12 @@ unsafe extern "C" {
 unsafe extern "C" {
     pub fn aeron_uri_parse_tag(tag_str: *const ::std::os::raw::c_char) -> i64;
 }
+unsafe extern "C" {
+    pub fn aeron_uri_parse_decimal(
+        value_str: *const ::std::os::raw::c_char,
+        value: *mut ::std::os::raw::c_longlong,
+    ) -> ::std::os::raw::c_int;
+}
 #[repr(u32)]
 #[derive(Debug, Copy, Clone, Hash, PartialEq, Eq)]
 pub enum aeron_driver_managed_resource_event_enum {
@@ -5364,6 +5370,7 @@ pub struct aeron_driver_uri_publication_params_stct {
     pub untethered_linger_timeout_ns: i64,
     pub untethered_resting_timeout_ns: u64,
     pub has_session_id: bool,
+    pub is_session_id_tagged: bool,
     pub session_id: i32,
     pub entity_tag: i64,
     pub response_correlation_id: i64,
@@ -5413,6 +5420,8 @@ const _: () = {
         [::std::mem::offset_of!(aeron_driver_uri_publication_params_stct, untethered_resting_timeout_ns) - 72usize];
     ["Offset of field: aeron_driver_uri_publication_params_stct::has_session_id"]
         [::std::mem::offset_of!(aeron_driver_uri_publication_params_stct, has_session_id) - 80usize];
+    ["Offset of field: aeron_driver_uri_publication_params_stct::is_session_id_tagged"]
+        [::std::mem::offset_of!(aeron_driver_uri_publication_params_stct, is_session_id_tagged) - 81usize];
     ["Offset of field: aeron_driver_uri_publication_params_stct::session_id"]
         [::std::mem::offset_of!(aeron_driver_uri_publication_params_stct, session_id) - 84usize];
     ["Offset of field: aeron_driver_uri_publication_params_stct::entity_tag"]
@@ -5514,6 +5523,9 @@ unsafe extern "C" {
         context_socket_sndbuf: usize,
         os_default_socket_sndbuf: usize,
     ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
+    pub fn aeron_publication_params_validate_stream_id(uri: *mut aeron_uri_t, stream_id: i32) -> ::std::os::raw::c_int;
 }
 unsafe extern "C" {
     pub fn aeron_driver_uri_get_timestamp_offset(
@@ -11157,7 +11169,7 @@ unsafe extern "C" {
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub struct aeron_network_publication_stct {
     pub conductor_fields: aeron_network_publication_stct_aeron_network_publication_conductor_fields_stct,
-    pub conductor_fields_pad: [u8; 112usize],
+    pub conductor_fields_pad: [u8; 104usize],
     pub pub_pos_position: aeron_position_t,
     pub pub_lmt_position: aeron_position_t,
     pub snd_pos_position: aeron_position_t,
@@ -11232,12 +11244,13 @@ pub struct aeron_network_publication_stct_aeron_network_publication_conductor_fi
     pub clean_position: i64,
     pub time_of_last_activity_ns: i64,
     pub last_snd_pos: i64,
+    pub flow_control_channel: *mut aeron_udp_channel_t,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
     ["Size of aeron_network_publication_stct_aeron_network_publication_conductor_fields_stct"][::std::mem::size_of::<
         aeron_network_publication_stct_aeron_network_publication_conductor_fields_stct,
-    >() - 144usize];
+    >() - 152usize];
     ["Alignment of aeron_network_publication_stct_aeron_network_publication_conductor_fields_stct"][::std::mem::align_of::<
         aeron_network_publication_stct_aeron_network_publication_conductor_fields_stct,
     >() - 8usize];
@@ -11290,6 +11303,12 @@ const _: () = {
         last_snd_pos
     )
         - 136usize];
+    [
+        "Offset of field: aeron_network_publication_stct_aeron_network_publication_conductor_fields_stct::flow_control_channel",
+    ][::std::mem::offset_of!(
+        aeron_network_publication_stct_aeron_network_publication_conductor_fields_stct,
+        flow_control_channel
+    ) - 144usize];
 };
 impl Default for aeron_network_publication_stct_aeron_network_publication_conductor_fields_stct {
     fn default() -> Self {
@@ -11329,7 +11348,7 @@ const _: () = {
     ["Offset of field: aeron_network_publication_stct::conductor_fields"]
         [::std::mem::offset_of!(aeron_network_publication_stct, conductor_fields) - 0usize];
     ["Offset of field: aeron_network_publication_stct::conductor_fields_pad"]
-        [::std::mem::offset_of!(aeron_network_publication_stct, conductor_fields_pad) - 144usize];
+        [::std::mem::offset_of!(aeron_network_publication_stct, conductor_fields_pad) - 152usize];
     ["Offset of field: aeron_network_publication_stct::pub_pos_position"]
         [::std::mem::offset_of!(aeron_network_publication_stct, pub_pos_position) - 256usize];
     ["Offset of field: aeron_network_publication_stct::pub_lmt_position"]
@@ -14523,7 +14542,6 @@ pub struct aeron_publication_image_stct {
     pub flow_control_over_runs_counter: *mut i64,
     pub nak_messages_sent_counter: *mut i64,
     pub loss_gap_fills_counter: *mut i64,
-    pub mapped_bytes_counter: *mut i64,
     pub publication_images_revoked_counter: *mut i64,
     pub invalid_packets_counter: *mut i64,
 }
@@ -14707,7 +14725,7 @@ const _: () = {
 };
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
-    ["Size of aeron_publication_image_stct"][::std::mem::size_of::<aeron_publication_image_stct>() - 1056usize];
+    ["Size of aeron_publication_image_stct"][::std::mem::size_of::<aeron_publication_image_stct>() - 1048usize];
     ["Alignment of aeron_publication_image_stct"][::std::mem::align_of::<aeron_publication_image_stct>() - 8usize];
     ["Offset of field: aeron_publication_image_stct::padding_before"]
         [::std::mem::offset_of!(aeron_publication_image_stct, padding_before) - 0usize];
@@ -14827,12 +14845,10 @@ const _: () = {
         [::std::mem::offset_of!(aeron_publication_image_stct, nak_messages_sent_counter) - 1016usize];
     ["Offset of field: aeron_publication_image_stct::loss_gap_fills_counter"]
         [::std::mem::offset_of!(aeron_publication_image_stct, loss_gap_fills_counter) - 1024usize];
-    ["Offset of field: aeron_publication_image_stct::mapped_bytes_counter"]
-        [::std::mem::offset_of!(aeron_publication_image_stct, mapped_bytes_counter) - 1032usize];
     ["Offset of field: aeron_publication_image_stct::publication_images_revoked_counter"]
-        [::std::mem::offset_of!(aeron_publication_image_stct, publication_images_revoked_counter) - 1040usize];
+        [::std::mem::offset_of!(aeron_publication_image_stct, publication_images_revoked_counter) - 1032usize];
     ["Offset of field: aeron_publication_image_stct::invalid_packets_counter"]
-        [::std::mem::offset_of!(aeron_publication_image_stct, invalid_packets_counter) - 1048usize];
+        [::std::mem::offset_of!(aeron_publication_image_stct, invalid_packets_counter) - 1040usize];
 };
 impl Default for aeron_publication_image_stct {
     fn default() -> Self {

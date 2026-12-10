@@ -498,6 +498,48 @@ impl<T: NativeResource> std::fmt::Debug for Borrowed<T> {
     }
 }
 
+/// A native object that C lends to a callback on the client conductor thread, such as the
+/// subscription and image of an image callback, while its owning handle may be in use on
+/// another thread. A handle with this storage has only the methods that are safe there, and it
+/// cannot leave the call or value that lent it
+pub struct Lent<'a, T: NativeResource>(std::ptr::NonNull<T>, std::marker::PhantomData<&'a T>);
+impl<T: NativeResource> Lent<'_, T> {
+    /// Panics if `ptr` is null
+    ///
+    /// # Safety
+    /// `ptr` points to a live native object for as long as this borrow is used
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) unsafe fn new(ptr: *mut T) -> Self {
+        Self(
+            std::ptr::NonNull::new(ptr).expect("native getter returned null"),
+            std::marker::PhantomData,
+        )
+    }
+}
+
+impl<T: NativeResource> resource_sealed::Storage for Lent<'_, T> {}
+impl<T: NativeResource> ResourceStorage<T> for Lent<'_, T> {
+    #[inline(always)]
+    fn get(&self) -> *mut T {
+        self.0.as_ptr()
+    }
+}
+impl<T: NativeResource> std::fmt::Debug for Lent<'_, T> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Lent").field(&self.0).finish()
+    }
+}
+
+/// Storage of a handle used on its owner's thread: every storage except [`Lent`]. Methods
+/// that must not run on the client conductor thread, such as a subscription's polls, need it
+pub trait OwnerThread<T: NativeResource>: ResourceStorage<T> {}
+impl<T: NativeResource> OwnerThread<T> for CResource<T> {}
+impl<T: NativeResource> OwnerThread<T> for LiveCResource<T> {}
+impl<T: NativeResource> OwnerThread<T> for Inline<T> {}
+impl<T: NativeResource> OwnerThread<T> for ScopedInline<'_, T> {}
+impl<T: NativeResource> OwnerThread<T> for Borrowed<T> {}
+
 /// Storage allowed for audited shared wrappers. Retained dependencies and cleanup
 /// must also be safe to use and drop across threads.
 #[doc(hidden)]

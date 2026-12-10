@@ -182,7 +182,9 @@ see the [handler lifetime guide](https://github.com/gsrxyz/rusteron/blob/main/do
   the last owning handle.
 - `image_at_index(i)` and `image_by_session_id(id)` return a retained
   `Option<AeronImage>`. The handle stays valid after the image closes or the
-  subscription drops, but a closed image polls zero fragments.
+  subscription drops, but a closed image polls zero fragments. Never poll it while
+  another thread polls its subscription: both share the image position, and the
+  compiler does not catch that race.
 - Raw-pointer construction, native struct references and forced cleanup require
   `unsafe` and the documented caller guarantees.
 

@@ -80,7 +80,7 @@ it copied. Configure handlers before starting a connection.
 - Replacing a running or borrowed callback returns an error. Change it after the call
   finishes.
 - Set the idle strategy before connecting. Replacing it afterwards is unsafe in
-  Aeron 1.54.3, because closing the context frees the replacement's state.
+  Aeron 1.54.4, because closing the context frees the replacement's state.
 
 ### Replacing callback state through its handler
 
@@ -238,7 +238,7 @@ Each object is driven by its own call, once a cycle:
 | `Aeron` client | Nothing with its conductor thread, the default. With an agent invoker, call `main_do_work()`. | Archive operations also run an agent-invoker conductor. See [client agent invoker](thread-safety.md#client-agent-invoker). |
 | `AeronArchive` | `archive.do_work()` | Runs an agent-invoker client's conductor, then hands one recording signal to the context's consumer, or one archive error to its error handler. With a conductor thread only the second part is left, and it can be skipped if you use neither a signal consumer nor errors for requests no longer awaited, because blocking calls dispatch the signals they meet. |
 | Persistent subscription | `ps.poll_fn(..)` | Drives its own archive client. With the agent invoker every poll also runs the client's conductor, so many persistent subscriptions on one client should use its conductor thread. |
-| `AeronArchiveReplayMerge` | `merge.poll_fn(..)` | Until it has merged or failed, poll only the merge and leave its archive client alone. `archive.do_work()`, `poll_for_error` and blocking calls read the same responses, skip the merge's, and stall it until its progress timeout. Archive errors come back as `Err` from the merge's poll. |
+| `AeronArchiveReplayMerge` | `unsafe { AeronArchiveReplayMerge::new(..) }`, then `merge.poll_fn(..)` | Poll the subscription only through the merge, never on another thread. Until it has merged or failed, poll only the merge and leave its archive client alone. `archive.do_work()`, `poll_for_error` and blocking calls read the same responses, skip the merge's, and stall it until its progress timeout. Archive errors come back as `Err` from the merge's poll. |
 
 ```rust,no_run
 # use rusteron_archive::*;
