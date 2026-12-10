@@ -223,7 +223,8 @@ fn bench_offer(c: &mut Criterion) {
                 b.iter_custom(|iters| {
                     timed(&h.publisher, &mut h.subscription, iters, &payload, false, || {
                         if h.publisher.try_claim_raw(payload_len, &claim_buf) >= 0 {
-                            claim_buf.commit().unwrap();
+                            // SAFETY: the claim succeeded and the publication is open
+                            unsafe { claim_buf.commit() }.unwrap();
                             true
                         } else {
                             false
@@ -270,8 +271,11 @@ fn bench_offer(c: &mut Criterion) {
                 b.iter_custom(|iters| {
                     timed(&h.publisher, &mut h.subscription, iters, &payload, true, || {
                         if h.publisher.try_claim_raw(payload_len, &claim_buf) >= 0 {
-                            claim_buf.data().copy_from_slice(black_box(&payload));
-                            claim_buf.commit().unwrap();
+                            // SAFETY: the claim succeeded and the publication is open
+                            unsafe {
+                                claim_buf.data().copy_from_slice(black_box(&payload));
+                                claim_buf.commit().unwrap();
+                            }
                             true
                         } else {
                             false

@@ -718,8 +718,15 @@ fn panicking_extension_aborts() {
         }
         unreachable!();
     }
+    // macOS drops `DYLD_*` when it runs `sh`, and a dynamic build needs it to load Aeron
+    let libraries = std::env::var_os("DYLD_FALLBACK_LIBRARY_PATH").unwrap_or_default();
     let output = std::process::Command::new("sh")
-        .args(["-c", "ulimit -c 0; exec \"$@\"", "extension-panic"])
+        .args([
+            "-c",
+            "ulimit -c 0; export DYLD_FALLBACK_LIBRARY_PATH=\"$TEST_LIBRARIES\"; exec \"$@\"",
+            "extension-panic",
+        ])
+        .env("TEST_LIBRARIES", libraries)
         .arg(std::env::current_exe().unwrap())
         .args([
             "--exact",

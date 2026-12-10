@@ -100,7 +100,7 @@ and [callback docs](https://github.com/gsrxyz/rusteron/blob/main/rusteron-archiv
 
 ### Callback arguments are borrowed
 
-Wrapper arguments such as `&AeronHeader`, `&AeronImageRef` and
+Wrapper arguments such as `&AeronHeader`, `&AeronImageRef`, `&AeronImageLent<'_>` and
 `&AeronArchiveRecordingDescriptorRef` are valid for the call only. Aeron may
 free or reuse the struct once the callback returns, so the compiler rejects code
 that keeps the references. Copy the fields you need, such
@@ -330,7 +330,10 @@ subscription and publication. `examples/request_response.rs` shows this.
   ```
   Zero-copy `try_claim_owned()` returns an `AeronClaim<'_>` that borrows the
   publication. An uncommitted claim aborts when dropped. Safe close of another
-  owning clone keeps the claim's owner alive. For example:
+  owning clone keeps the claim's owner alive. `commit()` and `abort()` take the claim
+  by value, so it finishes once. The driver reclaims a claim that stays unfinished past
+  its publication unblock timeout (15 s by default) as padding, and that deadline is not
+  enforced: finish the claim promptly and do not hold it across a long pause. For example:
 
   ```rust,no_run
   # use rusteron_client::*;
@@ -457,6 +460,9 @@ AeronCnc::read(dir, |cnc| {
 })?;
 # Ok(()) }
 ```
+
+For buffer claims, `try_claim_owned` is the safe route, and the raw `AeronBufferClaim`
+methods (`data`, `commit`, `abort`, `frame_header_mut`) are the `unsafe` fast route.
 
 For repeated queries, keep the handle from `AeronCnc::open(dir)?` and read
 `cnc.to_driver_heartbeat()` or its counters each cycle. `loss_reporter_read_fn`

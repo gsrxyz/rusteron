@@ -3113,6 +3113,12 @@ unsafe extern "C" {
     pub fn aeron_uri_parse_tag(tag_str: *const ::std::os::raw::c_char) -> i64;
 }
 unsafe extern "C" {
+    pub fn aeron_uri_parse_decimal(
+        value_str: *const ::std::os::raw::c_char,
+        value: *mut ::std::os::raw::c_longlong,
+    ) -> ::std::os::raw::c_int;
+}
+unsafe extern "C" {
     pub fn aeron_randomised_int32() -> i32;
 }
 unsafe extern "C" {

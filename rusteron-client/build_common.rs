@@ -678,6 +678,17 @@ fn build_from_source(_config: &RusteronBuildConfig, _docs_rs: &Path) {
     );
 }
 
+/// The Aeron version of this crate's submodule, recorded in a published bundle so a cached or
+/// downloaded bundle built against another Aeron is never linked
+#[allow(dead_code)]
+fn aeron_version() -> String {
+    match fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("aeron/version.txt")) {
+        Ok(version) => version.trim().to_string(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => "unknown".to_string(),
+        Err(error) => panic!("Failed to read Aeron version: {error}"),
+    }
+}
+
 #[allow(dead_code)]
 fn get_artifact_path() -> PathBuf {
     let feature = if LinkType::detect() == LinkType::Static {
@@ -725,6 +736,7 @@ fn publish_artifacts(cmake_build_path: &Path, out_path: &Path) -> std::io::Resul
         &publish_dir,
         &env::var("TARGET").expect("Cargo should set TARGET"),
         &env::var("CARGO_PKG_VERSION").expect("Cargo should set CARGO_PKG_VERSION"),
+        &aeron_version(),
     )?;
     println!("Artifacts published to: {}", publish_dir.display());
     Ok(())
@@ -747,6 +759,7 @@ fn validate_artifacts(artifacts_dir: &Path, config: &RusteronBuildConfig) -> std
         artifacts_dir,
         &env::var("TARGET").expect("Cargo should set TARGET"),
         &env::var("CARGO_PKG_VERSION").expect("Cargo should set CARGO_PKG_VERSION"),
+        &aeron_version(),
         &libraries,
     )
 }

@@ -84,6 +84,8 @@ extern crate self as rusteron_media_driver;
 
 pub mod environment;
 pub mod extensions;
+#[cfg(doctest)]
+mod ownership_contracts;
 pub mod testing;
 
 impl AeronDriverContext {
@@ -288,6 +290,40 @@ mod tests {
         assert_eq!(AeronThreadingMode::try_from(u32::MAX), Err(u32::MAX));
     }
 
+    /// The contract of the `unsafe` `foreach_metadata`: a whole number of 8-byte aligned
+    /// 512-byte records with `label_length` at most 380. C then walks the records in place and
+    /// stops at the first unused one
+    #[test]
+    fn foreach_metadata_walks_whole_records_and_stops_at_an_unused_one() {
+        #[repr(C, align(8))]
+        struct Records([u8; 3 * 512]);
+        let mut records = Records([0; 3 * 512]);
+        let size = std::mem::size_of::<aeron_counter_metadata_descriptor_t>();
+        assert_eq!(size, 512);
+        let label_length = std::mem::offset_of!(aeron_counter_metadata_descriptor_t, label_length);
+        let label = std::mem::offset_of!(aeron_counter_metadata_descriptor_t, label);
+        let type_id = std::mem::offset_of!(aeron_counter_metadata_descriptor_t, type_id);
+        let state = std::mem::offset_of!(aeron_counter_metadata_descriptor_t, state);
+        for (record, text) in [(0, &b"abc"[..]), (1, &b"de"[..])] {
+            let base = record * size;
+            let allocated = (AERON_COUNTER_RECORD_ALLOCATED as i32).to_ne_bytes();
+            records.0[base + state..][..4].copy_from_slice(&allocated);
+            records.0[base + type_id..][..4].copy_from_slice(&(7 + record as i32).to_ne_bytes());
+            records.0[base + label_length..][..4].copy_from_slice(&(text.len() as i32).to_ne_bytes());
+            records.0[base + label..][..text.len()].copy_from_slice(text);
+        }
+        // record 2 stays unused (state 0), so the walk stops there
+        let mut seen = Vec::new();
+        // SAFETY: three whole 8-byte aligned records, each label_length within 380
+        unsafe {
+            AeronCountersReader::foreach_metadata_fn(&mut records.0, |id, type_id, key, label| {
+                assert_eq!(key.len(), AeronCountersReader::MAX_KEY_LENGTH);
+                seen.push((id, type_id, label.to_vec()));
+            });
+        }
+        assert_eq!(seen, [(0, 7, b"abc".to_vec()), (1, 8, b"de".to_vec())]);
+    }
+
     #[test]
     fn ipv4_prefix_comparison_uses_both_addresses() {
         // SAFETY: in_addr contains one initialized integer and owns no external storage.
@@ -387,6 +423,22 @@ mod tests {
             ),
             "{error}"
         );
+        Ok(())
+    }
+
+    /// After `start(true)` the caller runs the conductor. A second start must not hand it to a
+    /// new thread as well, which Aeron C allows because it does not record the manual mode
+    #[test]
+    fn a_started_driver_refuses_a_second_start() -> Result<(), AeronCError> {
+        let context = AeronDriverContext::new()?;
+        let dir = std::env::temp_dir().join(format!("rusteron-second-start-{}", Aeron::nano_clock()));
+        context.set_dir(&dir.to_string_lossy().into_c_string())?;
+        context.set_dir_delete_on_start(true)?;
+        context.set_dir_delete_on_shutdown(true)?;
+        let driver = AeronDriver::new(&context)?;
+        driver.start(true)?;
+        assert!(driver.start(false).is_err(), "start(false) after start(true) must fail");
+        assert!(driver.start(true).is_err(), "a repeated start(true) must fail");
         Ok(())
     }
 

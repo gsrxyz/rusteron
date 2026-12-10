@@ -1080,7 +1080,8 @@ mod tests {
             rusteron_media_driver::AeronDriver::launch_embedded(media_driver_ctx.clone(), false);
 
         let ctx = AeronContext::new()?;
-        ctx.set_use_conductor_agent_invoker(true)?;
+        // SAFETY: this test thread alone drives the conductor and adds and closes resources
+        unsafe { ctx.set_use_conductor_agent_invoker(true)? };
         // SAFETY: this expression consumes the text before any context mutation
         ctx.set_dir(&unsafe { media_driver_ctx.get_dir() }.into_c_string())?;
         let aeron = Aeron::new(&ctx)?;
@@ -2448,8 +2449,11 @@ mod tests {
                             AeronCError::from_code(result as i32)
                         );
                     } else {
-                        buffer.data().write_all(&msg).unwrap();
-                        buffer.commit().unwrap();
+                        // SAFETY: the claim succeeded and the publication is open
+                        unsafe {
+                            buffer.data().write_all(&msg).unwrap();
+                            buffer.commit().unwrap();
+                        }
                     }
                 }
                 info!("stopping publisher thread");
@@ -4315,7 +4319,11 @@ mod tests {
     }
 
     impl AeronAvailableImageCallback for CountingAvailableImageHandler {
-        fn handle_aeron_on_available_image(&mut self, _subscription: &AeronSubscriptionRef, _image: &AeronImageRef) {
+        fn handle_aeron_on_available_image(
+            &mut self,
+            _subscription: &AeronSubscriptionLent<'_>,
+            _image: &AeronImageLent<'_>,
+        ) {
             self.available.fetch_add(1, Ordering::SeqCst);
         }
     }
@@ -4681,8 +4689,10 @@ mod tests {
     #[test]
     fn a_buffer_claim_with_no_buffer_has_no_data_and_no_header() {
         let mut claim = AeronBufferClaim::new_zeroed_on_heap();
-        assert!(claim.data().is_empty());
-        assert!(claim.frame_header_mut().is_none());
+        // SAFETY: the claim is empty
+        assert!(unsafe { claim.data() }.is_empty());
+        // SAFETY: the claim is empty
+        assert!(unsafe { claim.frame_header_mut() }.is_none());
     }
 
     /// A reserved value set on a claim reaches the subscriber
@@ -5816,13 +5826,15 @@ mod tests {
         let unavailable = {
             let retained = retained.clone();
             let retain_result = retain_result.clone();
-            SharedHandler::new_shared(move |subscription: &AeronSubscriptionRef, image: &AeronImageRef| {
-                let result = unsafe { subscription.image_retain(image) };
-                if result.is_ok() {
-                    retained.store(image.get_inner(), Ordering::Release);
-                }
-                *retain_result.lock().unwrap() = Some(result);
-            })
+            SharedHandler::new_shared(
+                move |subscription: &AeronSubscriptionLent<'_>, image: &AeronImageLent<'_>| {
+                    let result = unsafe { subscription.image_retain(image) };
+                    if result.is_ok() {
+                        retained.store(image.get_inner(), Ordering::Release);
+                    }
+                    *retain_result.lock().unwrap() = Some(result);
+                },
+            )
         };
         let publication = aeron
             .add_publication(AERON_IPC_STREAM, 1904, Duration::from_secs(5))
@@ -6235,10 +6247,11 @@ mod tests {
         rusteron_code_gen::test_logger::init(log::LevelFilter::Info);
         let (aeron, driver, _error_handler) = setup_aeron_for_uaf_test();
 
-        let avail_handler =
-            SharedHandler::new_shared(move |subscription: &AeronSubscriptionRef, image: &AeronImageRef| {
+        let avail_handler = SharedHandler::new_shared(
+            move |subscription: &AeronSubscriptionLent<'_>, image: &AeronImageLent<'_>| {
                 log::info!("Available image callback invoked");
-            });
+            },
+        );
 
         let local_avail = avail_handler.clone();
 
@@ -6286,8 +6299,9 @@ mod tests {
 
         const CYCLES: i32 = 5;
         for i in 0..CYCLES {
-            let handler =
-                SharedHandler::new_shared(move |_subscription: &AeronSubscriptionRef, _image: &AeronImageRef| {});
+            let handler = SharedHandler::new_shared(
+                move |_subscription: &AeronSubscriptionLent<'_>, _image: &AeronImageLent<'_>| {},
+            );
             let sub = aeron
                 .add_subscription(
                     AERON_IPC_STREAM,
@@ -6330,7 +6344,8 @@ mod tests {
 
         let ctx = AeronContext::new().unwrap();
         ctx.set_dir(&driver.dir().into_c_string()).unwrap();
-        ctx.set_use_conductor_agent_invoker(true).unwrap();
+        // SAFETY: this test thread alone drives the conductor and adds and closes resources
+        unsafe { ctx.set_use_conductor_agent_invoker(true) }.unwrap();
         let error_handler = SharedHandler::new_shared(TestErrorCount::default());
         ctx.set_error_handler(Some(error_handler.clone())).unwrap();
 
@@ -6438,7 +6453,8 @@ mod tests {
         let driver = rusteron_media_driver::testing::EmbeddedDriver::launch()?;
         let ctx = AeronContext::new()?;
         ctx.set_dir(&driver.dir().into_c_string())?;
-        ctx.set_use_conductor_agent_invoker(true)?;
+        // SAFETY: this test thread alone drives the conductor and adds and closes resources
+        unsafe { ctx.set_use_conductor_agent_invoker(true)? };
         let aeron = Aeron::new(&ctx)?;
         aeron.start()?;
 

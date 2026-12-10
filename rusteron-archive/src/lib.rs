@@ -2001,17 +2001,20 @@ mod tests {
             archive.get_max_recorded_position(recording_id)
         );
 
-        let replay_merge = AeronArchiveReplayMerge::new(
-            &subscription,
-            archive.clone(),
-            &replay_channel,
-            &replay_destination,
-            &live_destination,
-            recording_id,
-            start_position,
-            Aeron::epoch_clock(),
-            60_000,
-        )?;
+        // SAFETY: this thread polls the subscription only through the merge
+        let replay_merge = unsafe {
+            AeronArchiveReplayMerge::new(
+                &subscription,
+                archive.clone(),
+                &replay_channel,
+                &replay_destination,
+                &live_destination,
+                recording_id,
+                start_position,
+                Aeron::epoch_clock(),
+                60_000,
+            )
+        }?;
 
         info!(
             "ReplayMerge initialization: recordingId={}, startPosition={}, subscriptionChannel={:?}, replayChannel={:?}, replayDestination={:?}, liveDestination={:?}",
@@ -2201,7 +2204,8 @@ mod tests {
             let client_context = AeronContext::new()?;
             // SAFETY: client initialization froze the source context configuration.
             client_context.set_dir(&unsafe { aeron.context().get_dir().into_c_string() })?;
-            client_context.set_use_conductor_agent_invoker(true)?;
+            // SAFETY: this test thread alone drives the client and adds and closes resources
+            unsafe { client_context.set_use_conductor_agent_invoker(true)? };
             let client = Aeron::new(&client_context)?;
             client.start()?;
             let signals = Arc::new(AtomicUsize::new(0));
@@ -2271,7 +2275,8 @@ mod tests {
             let client_context = AeronContext::new()?;
             // SAFETY: client initialization froze the source context configuration.
             client_context.set_dir(&unsafe { aeron.context().get_dir().into_c_string() })?;
-            client_context.set_use_conductor_agent_invoker(true)?;
+            // SAFETY: this test thread alone drives the client and adds and closes resources
+            unsafe { client_context.set_use_conductor_agent_invoker(true)? };
             let client = Aeron::new(&client_context)?;
             client.start()?;
             let context = AeronArchiveContext::new()?;
@@ -2598,7 +2603,8 @@ mod tests {
 
         let client_context = AeronContext::new()?;
         client_context.set_dir(&driver.aeron_dir)?;
-        client_context.set_use_conductor_agent_invoker(true)?;
+        // SAFETY: this test thread alone drives the client and adds and closes resources
+        unsafe { client_context.set_use_conductor_agent_invoker(true)? };
         let client = Aeron::new(&client_context)?;
         client.start()?;
         let context = driver.archive_context(&client)?;

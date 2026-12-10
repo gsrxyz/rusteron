@@ -87,7 +87,8 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     let ctx = AeronContext::new()?;
     ctx.set_dir(&cformat!("{aeron_dir}"))?;
-    ctx.set_use_conductor_agent_invoker(mode == "invoker")?;
+    // SAFETY: this one thread drives the conductor and makes every add and close
+    unsafe { ctx.set_use_conductor_agent_invoker(mode == "invoker")? };
     let client = Client {
         aeron: Aeron::new(&ctx)?,
         invoker: mode == "invoker",

@@ -793,7 +793,7 @@ fn conductor_callback_panic_with_broken_stderr_does_not_abort() {
 fn child_conductor_callback_panics() {
     static FIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     let ipc = ipc(5023);
-    let on_available = SharedHandler::new_shared(|_: &AeronSubscriptionRef, _: &AeronImageRef| {
+    let on_available = SharedHandler::new_shared(|_: &AeronSubscriptionLent<'_>, _: &AeronImageLent<'_>| {
         FIRED.store(true, std::sync::atomic::Ordering::Release);
         boom()
     });

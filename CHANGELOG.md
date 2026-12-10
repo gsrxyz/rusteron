@@ -4,6 +4,26 @@ Main changes, newest first, grouped by published crate version. Release-only
 commits, build logs, and changes later reverted or superseded are omitted.
 Early history predating the available release tags is grouped separately.
 
+## 0.3.7
+
+- Upgraded to Aeron 1.54.4. Channel URIs are parsed more strictly (exact `true`/`false`, decimal numbers).
+
+### Breaking changes
+
+- These now need `unsafe`: `AeronBufferClaim::commit`/`abort`/`data`/`frame_header_mut`, `AeronContext::set_use_conductor_agent_invoker`, `AeronImage::release` and native `_release`, `AeronCountersReader::foreach_metadata`/`foreach_metadata_fn`, `AeronArchiveReplayMerge::new`, and the `AeronDriver` and `AeronDriverContext` getters that return driver internals.
+- A second `AeronDriver::start` returns an error.
+- `AeronCnc::read` lends `&AeronCncRef`, not `&mut AeronCncRef`.
+- Image callbacks get `&AeronSubscriptionLent<'_>` and `&AeronImageLent<'_>`, and `AeronImageConstants::subscription` returns a lent handle: no polls, `position`, `reject` or image-list walks.
+- Aeron 1.54.4 changed driver structs, so some generated driver accessors changed (`AeronDriverUriPublicationParams::new`, `AeronPublicationImage::mapped_bytes_counter`, `AeronNetworkPublication::conductor_fields_pad`).
+- Polls, `as_ref` and the image-list methods need `OwnerThread` storage, so they are not callable on a lent handle.
+
+### Changed
+
+- `Aeron::main_idle_strategy`, `AeronDriver::main_do_work` and `main_idle_strategy` stay safe and unchecked: call them only when you own the main loop.
+- Commit or abort a `try_claim_owned` claim promptly, well inside the driver's 15 s unblock timeout.
+
+Details and migration: [docs/migrating_0.2_to_0.3.md](docs/migrating_0.2_to_0.3.md#changes-in-037).
+
 ## 0.3.5
 
 - Redact archive credentials in debug

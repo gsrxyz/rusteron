@@ -57,15 +57,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             // the image callback runs on the client conductor thread, so it only queues the new client
             let new_clients: Arc<Mutex<Vec<(i32, i64)>>> = Arc::default();
             let on_image_clients = new_clients.clone();
-            let image_handler =
-                SharedHandler::new_shared(move |_subscription: &AeronSubscriptionRef, image: &AeronImageRef| {
+            let image_handler = SharedHandler::new_shared(
+                move |_subscription: &AeronSubscriptionLent<'_>, image: &AeronImageLent<'_>| {
                     if let Ok(constants) = image.get_constants() {
                         on_image_clients
                             .lock()
                             .unwrap()
                             .push((constants.session_id(), constants.correlation_id()));
                     }
-                });
+                },
+            );
             let server_subscription = aeron
                 .async_add_subscription(
                     &cformat!("{request_channel}"),

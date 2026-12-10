@@ -77,9 +77,13 @@ and joins the driver on drop.
 
 </details>
 
-Call `start` once. `start(true)` leaves the main agent to the calling thread, which
-then calls `main_do_work`. INVOKER mode requires it. `start(false)` runs every agent
-on native threads. See [driver extensions](../docs/driver-extensions.md#rules).
+Call `start` once: a second call returns an error. `start(true)` leaves the main agent to
+the calling thread, which then calls `main_do_work` and `main_idle_strategy`. Both are safe
+to call and add no check on the hot path, but only valid when your application owns the
+main loop: calling them while the conductor thread runs races it and is undefined behaviour
+in the C library, which the signature does not check.
+INVOKER mode requires it. `start(false)` runs every agent on native threads, so do not call
+them. See [driver extensions](../docs/driver-extensions.md#rules).
 
 ## UDP polling and send batches
 
