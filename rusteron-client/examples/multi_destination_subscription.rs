@@ -31,7 +31,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Channels are built with the typed URI builder instead of format!-strings.
     let mds_channel = {
         let builder = AeronUriStringBuilder::default();
-        builder.init_new()?;
         builder.media(Media::Udp)?.control_mode(ControlMode::Manual)?;
         builder.build(256)?
     };

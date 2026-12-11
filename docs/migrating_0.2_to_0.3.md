@@ -4,6 +4,17 @@
 still call the native functions directly. Most changes affect setup, callbacks,
 explicit type annotations and low-level FFI access.
 
+## Changes in 0.3.8
+
+| Change | Why, and what to do |
+| --- | --- |
+| `err_set` and `err_append` need `unsafe` | C reads `format` as a printf format and the wrapper passes no arguments. Pass text with no `%` in it |
+| `offerv`, `offerv_fn`, `local_sockaddrs`, `aeron_local_sockaddr_find_addrs`, `aeron_send_channel_send` and `aeron_send_channel_send_endpoint_address` need `unsafe` | C reads the struct argument as an array as long as the count argument. The count must not exceed the array you pass |
+| Media driver `bind`, `update_label`, `AeronPublicationImage::invalidate`, `AeronIpcPublication::reject`, `on_invalidate_image`, `link_subscribable`, `do_initial_parse` and `flow_control_parse_tagged_options` need `unsafe` | C reads as many bytes through a pointer as its length argument says. The length must not exceed the value it describes |
+| `AeronUriStringBuilder::default()` is ready for `put` | Drop any `init_new()` straight after `default()`. Keep `init_new()` only to reuse a builder |
+| `AeronUriStringBuilder::sprint`, `build` and `sprint_into` can return an error | They fail when the URI does not fit, or when the builder is closed or was never initialised. Before, C wrote past the buffer |
+| `AeronBufferClaim` is unchanged from 0.3.7 | Its methods stay `unsafe`. Use `try_claim_owned` for a safe claim |
+
 ## Changes in 0.3.7
 
 | Change | Why, and what to do |

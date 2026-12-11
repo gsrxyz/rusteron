@@ -1158,18 +1158,43 @@ mod tests {
     }
 
     #[test]
-    fn string_into_keeps_only_valid_written_bytes() -> Result<(), Box<dyn error::Error>> {
+    fn uri_builder_sprint_rejects_small_buffers() -> Result<(), Box<dyn error::Error>> {
+        // Default is ready for `put` without `init_new`
         let builder = AeronUriStringBuilder::default();
-        builder.init_new()?;
         let mut dst = String::with_capacity(64);
-        // No media set, so sprint fails before writing anything.
+        // No media set, so sprint fails before writing anything
         assert!(builder.sprint_into(&mut dst).is_err());
         assert_eq!(dst, "");
 
         builder.media(Media::Ipc)?.put(c"alias", c"\u{e9}")?;
-        // "aeron:ipc?alias=" is 16 bytes, so 17 bytes of output split the 2-byte char.
-        let mut dst = String::with_capacity(18);
-        builder.sprint_into(&mut dst)?;
+        builder.put(c"tags", c"1")?;
+        let uri = builder.build(64)?;
+        assert_eq!(uri.len(), "aeron:ipc?alias=\u{e9}|tags=1".len());
+        // C writes past the end once an entry is cut short, so any buffer without room
+        // for the whole URI and its NUL is refused before C runs
+        for capacity in [0, 10, uri.len() - 6, uri.len()] {
+            let mut buffer = vec![0xAA; capacity + 8];
+            assert!(builder.sprint(&mut buffer[..capacity]).is_err(), "capacity {capacity}");
+            assert!(buffer.iter().all(|&b| b == 0xAA), "capacity {capacity} wrote bytes");
+        }
+        let mut buffer = vec![0xAA; uri.len() + 1];
+        builder.sprint(&mut buffer)?;
+        assert_eq!(&buffer[..uri.len()], uri.as_bytes());
+        assert_eq!(buffer[uri.len()], 0);
+
+        // `aeron-spy:` is stored as `__prefix` and printed as `aeron-spy:`, so it is sized apart
+        let spy_uri = "aeron-spy:aeron:ipc";
+        let spy: AeronUriStringBuilder = spy_uri.parse()?;
+        let mut buffer = vec![0xAA; spy_uri.len() + 1];
+        assert!(spy.sprint(&mut buffer[..spy_uri.len()]).is_err());
+        spy.sprint(&mut buffer)?;
+        assert_eq!(&buffer[..spy_uri.len()], spy_uri.as_bytes());
+
+        // `put` takes any `CStr`, so `sprint_into` keeps only the UTF-8 part of the URI
+        let raw = AeronUriStringBuilder::default();
+        raw.media(Media::Ipc)?.put(c"alias", c"\xff")?;
+        let mut dst = String::with_capacity(64);
+        raw.sprint_into(&mut dst)?;
         assert_eq!(dst, "aeron:ipc?alias=");
         Ok(())
     }
@@ -2198,6 +2223,22 @@ mod tests {
         AeronCncMetadata::read_from_file(&cstr, |cnc| {
             assert!(cnc.pid() > 0);
         })?;
+        // Each call maps the CnC file again, so a missing unmap, also after a panic in the
+        // handler, leaves one more mapping behind. Only Linux lists them in `/proc/self/maps`
+        if cfg!(target_os = "linux") {
+            let cnc_maps = || -> std::io::Result<usize> {
+                let maps = std::fs::read_to_string("/proc/self/maps")?;
+                Ok(maps.lines().filter(|line| line.contains("cnc.dat")).count())
+            };
+            let before = cnc_maps()?;
+            for _ in 0..100 {
+                AeronCncMetadata::read_from_file(&cstr, |_| {})?;
+            }
+            let panicked =
+                std::panic::catch_unwind(|| AeronCncMetadata::read_from_file(&cstr, |_| panic!("handler panic")));
+            assert!(panicked.is_err());
+            assert_eq!(cnc_maps()?, before);
+        }
         // SAFETY: this expression consumes the text before any context mutation
         assert!(AeronCnc::open(&unsafe { ctx.get_dir() }.into_c_string())?.get_to_driver_heartbeat_ms()? > 0);
         // SAFETY: this expression consumes the text before any context mutation
@@ -5235,7 +5276,6 @@ mod tests {
     /// Builds a `control-mode=manual` (MDS/MDC) UDP channel string.
     fn manual_control_mode_channel() -> std::ffi::CString {
         let builder = AeronUriStringBuilder::default();
-        builder.init_new().unwrap();
         builder
             .media(Media::Udp)
             .unwrap()

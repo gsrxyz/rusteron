@@ -176,10 +176,21 @@ jobs:
         run: |
           # cargo-release changes the crate version after CI builds these files.
           # The C API stays the same. Update the metadata to match the published crate.
+          # Only line 2 is the crate version; line 3 (Aeron version) must be kept
+          count=0
           while IFS= read -r -d '' metadata; do
-            target=$(head -n 1 "$metadata")
-            printf '%s\n%s\n' "$target" "$RELEASE_VERSION" > "$metadata"
+            sed -i "2s/.*/$RELEASE_VERSION/" "$metadata"
+            # A bundle without its Aeron version is rejected by every build, so fail before uploading
+            if [ -z "$(sed -n 3p "$metadata")" ]; then
+              echo "$metadata must have target, crate version and Aeron version lines" >&2
+              exit 1
+            fi
+            count=$((count + 1))
           done < <(find artifacts -type f -name bindings-target.txt -print0)
+          if [ "$count" -eq 0 ]; then
+            echo "No bindings-target.txt found under artifacts" >&2
+            exit 1
+          fi
 
       - name: Package artifacts
         shell: bash

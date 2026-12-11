@@ -666,6 +666,7 @@ mod tests {
             return_type: arg("", ret, ArgProcessing::Default),
             arguments: args,
             docs: Default::default(),
+            variadic: false,
         }
     }
 

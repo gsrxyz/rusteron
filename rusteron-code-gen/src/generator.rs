@@ -41,6 +41,8 @@ pub struct Method {
     pub return_type: Arg,
     pub arguments: Vec<Arg>,
     pub docs: BTreeSet<String>,
+    /// The C function takes `...`, which the generated wrapper never passes
+    pub variadic: bool,
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -228,21 +230,82 @@ const POINTER_OUTPUT_METHODS: &[&str] = &["constants", "buffers", "values", "get
 const CUSTOM_FIELD_GETTERS: &[(&str, &str)] = &[("aeron_buffer_claim_t", "data")];
 
 /// Why a generated method is `unsafe`, apart from returning unchecked text. Each reason adds
-/// its own `# Safety` section, so a new reason needs both a flag and a doc
-struct MethodUnsafety {
-    raw_pointer_args: bool,
-    raw_callback_args: bool,
+/// its own `# Safety` section
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnsafeReason {
+    /// Driver-context suppliers expose raw callbacks without clientd arguments
+    RawCallbackArgs,
+    RawPointerArgs,
     /// A setter passes a value C frees later (see [`crate::arg_classifier::is_c_owned_set_type`])
-    c_takes_ownership: bool,
-    output_has_pointers: bool,
-    raw_lifecycle: bool,
+    CTakesOwnership,
+    OutputHasPointers,
+    RawLifecycle,
     /// A method of an output slot (see [`CWrapper::is_output_slot`])
-    follows_slot_pointers: bool,
+    FollowsSlotPointers,
     /// See [`CONDUCTOR_THREAD_FNS`]
-    conductor_thread: bool,
+    ConductorThread,
     /// See [`RECORD_BUFFER_FNS`]
-    record_buffer: bool,
+    RecordBuffer,
+    /// The C function takes `...`: it reads one argument per conversion in `format`, and the
+    /// wrapper passes none
+    Variadic,
+    /// A struct pointer followed by a count, such as `offerv`'s `iov` and `iovcnt`. The wrapper
+    /// takes one struct by reference, and C reads or writes `count` of them
+    StructArray,
+    /// A pointer passed next to a separate `<name>_length`, `_len` or `_size` argument that the
+    /// caller sets, such as `update_label(counter_id, label_length, label)`
+    TrustedLength,
 }
+
+impl UnsafeReason {
+    fn safety_doc(self) -> &'static str {
+        match self {
+            Self::RawCallbackArgs => {
+                "The callback must satisfy the native ABI, ownership, lifetime and threading contracts for every invocation. It must initialize all required outputs and must not unwind through C. Prefer a typed strategy setter when available."
+            }
+            Self::RawPointerArgs => {
+                "Raw pointer arguments must have the size, alignment, initialization and lifetime required by the native function. Writable pointers require exclusive access. Keep any retained pointers valid until native cleanup."
+            }
+            Self::CTakesOwnership => {
+                "C takes ownership of this value and frees it during native cleanup. Prevent further use or cleanup through Rust aliases, keep a counter's client alive, and release any replaced value exactly once. Do not replace it while a borrowed view is in use."
+            }
+            Self::OutputHasPointers => {
+                "The output may contain borrowed native pointers. Do not use those pointers after the queried handle is dropped or changed. Prefer the lifetime-bound `get_constants`, `get_buffers` or `get_values` method."
+            }
+            Self::RawLifecycle => {
+                "This bypasses Rust ownership. Keep all retained pointers valid until native cleanup. Initializers require exclusive access and must not overwrite live native state or invalidate borrowed views. After raw removal or deletion, prevent all further access and Rust cleanup through every alias. Prefer the owning handle's constructor, close or cancel method."
+            }
+            Self::FollowsSlotPointers => {
+                "C follows the pointers stored in this struct, which keeps nothing alive. They must come from the successful native call that filled it, and that handle and its client must still be open: closing either unmaps the buffer. The claim must not be finished yet. Zeroed, stale or finished storage is undefined behaviour, even through a clone: Aeron C does not empty the claim after a finish, so `abort` on a claim that was never filled writes through a null header and crashes, and a second `commit` or `abort` rewrites the old frame, which may by then hold a newer message. A claim may be reused, but only after another successful `try_claim`. No slice or header from `data` or `frame_header_mut`, of this struct or a clone, may be in use during the call. Prefer a lifetime-bound form, such as `try_claim_owned`, where there is one."
+            }
+            Self::ConductorThread => {
+                "Aeron C does not synchronise this with the client conductor, and `Aeron: Sync` cannot check it. In agent-invoker mode, every call that reaches the conductor runs conductor work on the calling thread: `main_do_work`, `main_idle_strategy`, adding, closing or dropping the client, publications, subscriptions and counters, polling or dropping an unfinished async add, adding or removing destinations, `next_available_session_id` and handler changes, including those made inside blocking helpers and Archive calls. Make them from one thread at a time. Calling `main_idle_strategy` outside agent-invoker mode, or from another thread, races the background conductor thread, which owns the idle strategy state."
+            }
+            Self::RecordBuffer => {
+                "C steps through the buffer in 512-byte metadata records and checks neither that a whole record fits nor each record's `label_length`. The buffer must hold a whole number of 512-byte records, be 8-byte aligned, and every allocated record's `label_length` must be in 0..=380 (as in a counters metadata buffer); a negative length is cast to a huge `size_t`. Anything else is an out-of-bounds read."
+            }
+            Self::Variadic => {
+                "C reads one argument for each conversion in `format`, and this wrapper passes none. `format` must contain no conversions (`%%` is fine), otherwise C reads arguments that were never passed."
+            }
+            Self::StructArray => {
+                "C treats the struct argument as the first of an array as long as the count that follows it. The reference must point into an array of at least that many initialised structs, otherwise C reads or writes past it."
+            }
+            Self::TrustedLength => {
+                "C reads or writes as many bytes through the pointer as the length argument named after it says, and the wrapper does not check that the referenced value is that long. The length must not exceed the size of the value it describes."
+            }
+        }
+    }
+}
+
+/// One generated method of a wrapper
+struct GeneratedMethod {
+    tokens: TokenStream,
+    /// Kept off handles lent to conductor callbacks, as it must not run on the conductor thread
+    owner_thread_only: bool,
+}
+
+/// The reasons a generated method is `unsafe`, in the order their `# Safety` docs appear
+struct MethodUnsafety(Vec<UnsafeReason>);
 
 impl MethodUnsafety {
     fn new(
@@ -278,7 +341,7 @@ impl MethodUnsafety {
                 matches!(syn::parse2::<syn::FnArg>(arg.clone()),
                 Ok(syn::FnArg::Typed(arg)) if matches!(*arg.ty, Type::Ptr(_)))
             });
-        // Driver-context suppliers expose raw callbacks without clientd arguments.
+        // Driver-context suppliers expose raw callbacks without clientd arguments
         let raw_callback_args = type_name == "aeron_driver_context_t"
             && fn_arguments.iter().any(|arg| {
                 matches!(syn::parse2::<syn::FnArg>(arg.clone()),
@@ -287,68 +350,62 @@ impl MethodUnsafety {
                             callback_aliases.contains(&segment.ident.to_string()))))
             });
         let follows_slot_pointers = wrappers.get(type_name).is_some_and(CWrapper::is_output_slot);
-        Self {
-            raw_pointer_args,
-            raw_callback_args,
-            c_takes_ownership,
-            output_has_pointers,
-            raw_lifecycle,
-            follows_slot_pointers,
-            conductor_thread: CONDUCTOR_THREAD_FNS.contains(&fn_name),
-            record_buffer: RECORD_BUFFER_FNS.contains(&fn_name),
-        }
+        let variadic = method.variadic;
+        // The first argument is the handle itself, so `try_claim(publication, length, ..)`
+        // is not an array. A bounded prefix length is a bit count, not an array length
+        let struct_array = method.arguments.windows(2).skip(1).any(|pair| {
+            pair[0].is_any_pointer()
+                && wrappers.contains_key(pair[0].base_type())
+                && pair[1].is_usize()
+                && crate::arg_classifier::prefix_limit(fn_name, &pair[1].name).is_none()
+        });
+        // Pairs the parser folded into a slice or `&str` carry their own length, so only
+        // lengths still passed through as plain arguments count
+        let trusted_length = method.arguments.iter().any(|length| {
+            matches!(length.processing, ArgProcessing::Default)
+                && ["_length", "_len", "_size"]
+                    .iter()
+                    .find_map(|suffix| length.name.strip_suffix(suffix))
+                    .is_some_and(|base| {
+                        method
+                            .arguments
+                            .iter()
+                            .any(|arg| arg.name == base && arg.is_any_pointer())
+                    })
+        });
+        let conductor_thread = CONDUCTOR_THREAD_FNS.contains(&fn_name);
+        let record_buffer = RECORD_BUFFER_FNS.contains(&fn_name);
+        Self(
+            [
+                (raw_callback_args, UnsafeReason::RawCallbackArgs),
+                (raw_pointer_args, UnsafeReason::RawPointerArgs),
+                (c_takes_ownership, UnsafeReason::CTakesOwnership),
+                (output_has_pointers, UnsafeReason::OutputHasPointers),
+                (raw_lifecycle, UnsafeReason::RawLifecycle),
+                (follows_slot_pointers, UnsafeReason::FollowsSlotPointers),
+                (conductor_thread, UnsafeReason::ConductorThread),
+                (record_buffer, UnsafeReason::RecordBuffer),
+                (variadic, UnsafeReason::Variadic),
+                (struct_array, UnsafeReason::StructArray),
+                (trusted_length, UnsafeReason::TrustedLength),
+            ]
+            .into_iter()
+            .filter_map(|(applies, reason)| applies.then_some(reason))
+            .collect(),
+        )
     }
 
     fn any(&self) -> bool {
-        self.raw_pointer_args
-            || self.raw_callback_args
-            || self.c_takes_ownership
-            || self.output_has_pointers
-            || self.raw_lifecycle
-            || self.follows_slot_pointers
-            || self.conductor_thread
-            || self.record_buffer
+        !self.0.is_empty()
     }
 
     fn docs(&self) -> Vec<TokenStream> {
-        let reasons = [
-            (
-                self.raw_callback_args,
-                "The callback must satisfy the native ABI, ownership, lifetime and threading contracts for every invocation. It must initialize all required outputs and must not unwind through C. Prefer a typed strategy setter when available.",
-            ),
-            (
-                self.raw_pointer_args,
-                "Raw pointer arguments must have the size, alignment, initialization and lifetime required by the native function. Writable pointers require exclusive access. Keep any retained pointers valid until native cleanup.",
-            ),
-            (
-                self.c_takes_ownership,
-                "C takes ownership of this value and frees it during native cleanup. Prevent further use or cleanup through Rust aliases, keep a counter's client alive, and release any replaced value exactly once. Do not replace it while a borrowed view is in use.",
-            ),
-            (
-                self.output_has_pointers,
-                "The output may contain borrowed native pointers. Do not use those pointers after the queried handle is dropped or changed. Prefer the lifetime-bound `get_constants`, `get_buffers` or `get_values` method.",
-            ),
-            (
-                self.raw_lifecycle,
-                "This bypasses Rust ownership. Keep all retained pointers valid until native cleanup. Initializers require exclusive access and must not overwrite live native state or invalidate borrowed views. After raw removal or deletion, prevent all further access and Rust cleanup through every alias. Prefer the owning handle's constructor, close or cancel method.",
-            ),
-            (
-                self.follows_slot_pointers,
-                "C follows the pointers stored in this struct, which keeps nothing alive. They must come from the successful native call that filled it, and that handle and its client must still be open: closing either unmaps the buffer. The claim must not be finished yet. Zeroed, stale or finished storage is undefined behaviour, even through a clone. No slice or header from `data` or `frame_header_mut`, of this struct or a clone, may be in use during the call. Prefer a lifetime-bound form, such as `try_claim_owned`, where there is one.",
-            ),
-            (
-                self.conductor_thread,
-                "Aeron C does not synchronise this with the client conductor, and `Aeron: Sync` cannot check it. In agent-invoker mode, every call that reaches the conductor runs conductor work on the calling thread: `main_do_work`, `main_idle_strategy`, adding, closing or dropping the client, publications, subscriptions and counters, polling or dropping an unfinished async add, adding or removing destinations, `next_available_session_id` and handler changes, including those made inside blocking helpers and Archive calls. Make them from one thread at a time. Calling `main_idle_strategy` outside agent-invoker mode, or from another thread, races the background conductor thread, which owns the idle strategy state.",
-            ),
-            (
-                self.record_buffer,
-                "C steps through the buffer in 512-byte metadata records and checks neither that a whole record fits nor each record's `label_length`. The buffer must hold a whole number of 512-byte records, be 8-byte aligned, and every allocated record's `label_length` must be in 0..=380 (as in a counters metadata buffer); a negative length is cast to a huge `size_t`. Anything else is an out-of-bounds read.",
-            ),
-        ];
-        reasons
-            .into_iter()
-            .filter(|(applies, _)| *applies)
-            .flat_map(|(_, text)| [quote! { #[doc = "# Safety"] }, quote! { #[doc = #text] }])
+        self.0
+            .iter()
+            .flat_map(|reason| {
+                let text = reason.safety_doc();
+                [quote! { #[doc = "# Safety"] }, quote! { #[doc = #text] }]
+            })
             .collect()
     }
 }
@@ -1163,7 +1220,7 @@ impl CWrapper {
         wrappers: &BTreeMap<String, CWrapper>,
         closure_handlers: &Vec<CHandler>,
         ref_getters: &mut Vec<TokenStream>,
-    ) -> Vec<(TokenStream, bool)> {
+    ) -> Vec<GeneratedMethod> {
         let lent_to_conductor = lent_to_conductor_callbacks(self, closure_handlers);
         self.methods
             .iter()
@@ -1714,7 +1771,31 @@ impl CWrapper {
                     && !unsafety.any()
                     && !unchecked_text
                     && !CONDUCTOR_THREAD_SAFE_FNS.contains(&method.fn_name.as_str());
-                (tokens, owner_thread_only)
+                GeneratedMethod { tokens, owner_thread_only }
+            })
+            .chain(self.custom_method_string_helpers(wrappers))
+            .collect()
+    }
+
+    /// The `_into` and `_as_string` helpers of a method hand-written in `aeron_custom.rs`. They
+    /// call the base method by name, so they stay generated and use its bounds checks
+    fn custom_method_string_helpers(&self, wrappers: &BTreeMap<String, CWrapper>) -> Vec<GeneratedMethod> {
+        self.methods
+            .iter()
+            .filter(|method| self.skipped_methods.contains(&method.struct_method_name))
+            .filter_map(|method| {
+                let fn_name = Ident::new(&method.struct_method_name, proc_macro2::Span::call_site());
+                let uses_self = method
+                    .arguments
+                    .first()
+                    .is_some_and(|arg| arg.is_single_mut_pointer() && arg.c_type.ends_with(&self.type_name));
+                let mut helpers = vec![];
+                let docs = get_docs(&method.docs, wrappers, None);
+                Self::add_mut_string_methods_if_applicable(method, &fn_name, uses_self, &docs, &mut helpers);
+                (!helpers.is_empty()).then(|| GeneratedMethod {
+                    tokens: quote! { #(#helpers)* },
+                    owner_thread_only: false,
+                })
             })
             .collect()
     }
@@ -2054,7 +2135,7 @@ impl CWrapper {
                             /// use and that its owner frees, such as the driver's counters or an
                             /// agent's command queue. Use the result only while that owner is
                             /// open and no native thread uses the memory, such as before the
-                            /// driver starts.
+                            /// driver starts
                         },
                     ),
                     _ if written_by_native_threads => (
@@ -2063,7 +2144,7 @@ impl CWrapper {
                             /// # Safety
                             /// The native object's own threads write this field while it runs.
                             /// Read it only while no native thread uses the object, such as
-                            /// before the driver starts.
+                            /// before the driver starts
                         },
                     ),
                     _ if copies_live_struct => (
@@ -2072,7 +2153,7 @@ impl CWrapper {
                             /// # Safety
                             /// This copies a struct that the native object's own threads may be
                             /// changing, such as an agent or a command queue. Call it only while no
-                            /// native thread uses the object, such as before the driver starts.
+                            /// native thread uses the object, such as before the driver starts
                         },
                     ),
                     "& str"
@@ -2416,7 +2497,7 @@ impl CWrapper {
                     quote! {
                         /// # Safety
                         /// For handles with native methods, initialise the native state
-                        /// before calling those methods. Zeroed storage is not a connection.
+                        /// before calling those methods. Zeroed storage is not a connection
                     },
                 )
             } else {
@@ -2815,6 +2896,7 @@ mod pointer_storage_tests {
                 },
                 arguments: vec![],
                 docs: BTreeSet::new(),
+                variadic: false,
             });
             assert!(!value.caches_owned_value_pointer(), "{name}");
         }
@@ -3732,6 +3814,7 @@ mod is_callback_only_tests {
             return_type: arg(return_type),
             arguments: arguments.iter().map(|a| arg(a)).collect(),
             docs: BTreeSet::new(),
+            variadic: false,
         }
     }
 
@@ -3907,12 +3990,15 @@ pub fn generate_rust_code(
     let (owner_thread_methods, generated_methods): (Vec<_>, Vec<_>) = wrapper
         .generate_methods(wrappers, closure_handlers, &mut ref_getters)
         .into_iter()
-        .partition(|(_, owner_thread_only)| *owner_thread_only);
-    let owner_thread_methods = owner_thread_methods.into_iter().map(|(tokens, _)| tokens).collect_vec();
-    let generated_methods = generated_methods.into_iter().map(|(tokens, _)| tokens).collect_vec();
+        .partition(|method| method.owner_thread_only);
+    let owner_thread_methods = owner_thread_methods
+        .into_iter()
+        .map(|method| method.tokens)
+        .collect_vec();
+    let generated_methods = generated_methods.into_iter().map(|method| method.tokens).collect_vec();
     // Associated functions stay on the default handle so `Aeron::nano_clock()`
     // does not need a storage type argument. Receiver methods work on all storage,
-    // except those that must not run on the conductor thread, which need `OwnerThread`.
+    // except those that must not run on the conductor thread, which need `OwnerThread`
     let method_impl: syn::ItemImpl =
         syn::parse2(quote! { impl Placeholder { #(#generated_methods)* } }).expect("generated methods");
     let (static_methods, methods): (Vec<_>, Vec<_>) = method_impl
@@ -4882,11 +4968,11 @@ pub fn generate_rust_code(
         let lent_name = format_ident!("{}Lent", wrapper.class_name);
         quote! {
             /// Form lent to callbacks that run on the client conductor thread, and to values
-            /// read from it. It has only the methods that are safe there.
+            /// read from it. It has only the methods that are safe there
             ///
             /// Why: `image_count`, `is_connected` and the image-list walks mark the newest image
             /// list as seen, which lets the conductor free the list a concurrent `poll` is still
-            /// reading (a use-after-free in Aeron C), so this form omits them.
+            /// reading (a use-after-free in Aeron C), so this form omits them
             pub type #lent_name<'a> = #class_name<Lent<'a, #type_name>>;
         }
     } else {
@@ -5679,18 +5765,65 @@ mod tests {
         }
     }
 
-    /// The list of safe main-loop calls with an unchecked threading contract
+    fn unsafe_reasons(file: &str, native: &str, fn_name: &str) -> Vec<UnsafeReason> {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("bindings/{file}.rs"));
+        let bindings = crate::parse_bindings(&path);
+        let method = bindings.wrappers[native]
+            .methods
+            .iter()
+            .find(|method| method.fn_name == fn_name)
+            .unwrap_or_else(|| panic!("missing {fn_name} on {native}"));
+        // No Rust arguments, so the raw pointer rule cannot hide the rule under test
+        MethodUnsafety::new(native, method, &bindings.wrappers, &[], &BTreeSet::new()).0
+    }
+
+    /// Rules that look at the C arguments, and the cases each must leave alone
     #[test]
-    fn main_loop_calls_are_safe_and_documented() {
-        assert_eq!(
-            MAIN_LOOP_FNS,
-            [
-                "aeron_main_idle_strategy",
-                "aeron_driver_main_do_work",
-                "aeron_driver_main_idle_strategy"
-            ]
-        );
-        assert_eq!(CONDUCTOR_THREAD_FNS, ["aeron_context_set_use_conductor_agent_invoker"]);
+    fn argument_shapes_set_their_unsafe_reason() {
+        for (file, native, fn_name, reason, applies) in [
+            ("client", "aeron_t", "aeron_err_set", UnsafeReason::Variadic, true),
+            (
+                "client",
+                "aeron_publication_t",
+                "aeron_publication_offerv",
+                UnsafeReason::StructArray,
+                true,
+            ),
+            // The count follows the handle, and the claim is not an array
+            (
+                "client",
+                "aeron_publication_t",
+                "aeron_publication_try_claim",
+                UnsafeReason::StructArray,
+                false,
+            ),
+            // A prefix length is a bit count that the wrapper bounds
+            (
+                "media-driver",
+                "in_addr",
+                "aeron_ipv4_does_prefix_match",
+                UnsafeReason::StructArray,
+                false,
+            ),
+            (
+                "media-driver",
+                "aeron_counters_manager_t",
+                "aeron_counters_manager_update_label",
+                UnsafeReason::TrustedLength,
+                true,
+            ),
+            // The parser folds `buffer` and `buffer_len` into one slice
+            (
+                "client",
+                "aeron_uri_string_builder_t",
+                "aeron_uri_string_builder_sprint",
+                UnsafeReason::TrustedLength,
+                false,
+            ),
+        ] {
+            let reasons = unsafe_reasons(file, native, fn_name);
+            assert_eq!(reasons.contains(&reason), applies, "{fn_name}: {reasons:?}");
+        }
     }
 
     /// The constants forwarders replace a hand-written `stream_id` and `registration_id`, so a
@@ -5772,8 +5905,9 @@ mod tests {
         bindings.wrappers[native]
             .generate_methods(&bindings.wrappers, &bindings.handlers, &mut vec![])
             .into_iter()
-            .filter(|(_, owner_thread_only)| *owner_thread_only)
-            .flat_map(|(tokens, _)| {
+            .filter(|method| method.owner_thread_only)
+            .flat_map(|method| {
+                let tokens = method.tokens;
                 syn::parse2::<syn::ItemImpl>(quote! { impl Placeholder { #tokens } })
                     .unwrap()
                     .items
@@ -6022,6 +6156,7 @@ mod usability_attribute_tests {
                 arg("constants", "* mut aeron_x_constants_t"),
             ],
             docs: Default::default(),
+            variadic: false,
         };
         let session_id = Method {
             struct_method_name: "session_id".into(),

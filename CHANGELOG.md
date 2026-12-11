@@ -4,6 +4,22 @@ Main changes, newest first, grouped by published crate version. Release-only
 commits, build logs, and changes later reverted or superseded are omitted.
 Early history predating the available release tags is grouped separately.
 
+## 0.3.8
+
+- Fix precompiled binaries no longer working in 0.3.7
+- `AeronBufferClaim` keeps the plain generated Aeron calls, which stay `unsafe` with their risks documented. `try_claim_owned` is the safe route. A safer claim API is planned for 0.4.x
+- `AeronUriStringBuilder::default()` returns a builder ready for `put`. Before, `put` would crash. It panics only if the allocator cannot provide the parameter map
+- `AeronUriStringBuilder::sprint` (and `build`, `sprint_into`) returns an error when the buffer cannot hold the whole URI, or when the builder is closed or was never initialised. Before, Aeron C wrote past the end of the buffer once an entry was cut short
+- `AeronCncMetadata::read_from_file` unmaps the CnC file, also when the handler panics. Before, every call leaked the mapping
+- The owned fragment assemblers no longer invalidate the pointer C holds to the handler when `handler_mut` is called
+
+### Breaking changes
+
+- These now need `unsafe`: `err_set` and `err_append` (C reads `format` as a printf format, and the wrapper passes no arguments), and `offerv`, `offerv_fn`, `local_sockaddrs`, `aeron_local_sockaddr_find_addrs`, `aeron_send_channel_send` and `aeron_send_channel_send_endpoint_address` (C reads the struct argument as an array as long as the count)
+- These media driver methods now need `unsafe`, because C trusts a separate length argument for one of their pointers: `bind`, `update_label`, `invalidate` (publication image), `reject` (IPC publication), `on_invalidate_image`, `link_subscribable`, `do_initial_parse` and `flow_control_parse_tagged_options`
+
+Details and migration: [docs/migrating_0.2_to_0.3.md](docs/migrating_0.2_to_0.3.md#changes-in-038).
+
 ## 0.3.7
 
 - Upgraded to Aeron 1.54.4. Channel URIs are parsed more strictly (exact `true`/`false`, decimal numbers).
