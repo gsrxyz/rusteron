@@ -460,7 +460,7 @@ fn claiming_is_safe_and_finishes_once() {}
 ///     Ok(())
 /// }
 /// ```
-fn retained_image_compiles_inside_unsafe() {}
+fn retained_image_is_safe_on_the_owner_thread() {}
 
 /// ```compile_fail,E0277
 /// # use rusteron_client::*;
@@ -640,3 +640,33 @@ fn handles_that_cannot_be_lent_borrow_on_any_storage() {}
 /// fn check(image: &AeronImageRef) { let _ = image.release(); }
 /// ```
 fn image_release_requires_unsafe() {}
+
+/// C reads `iovcnt` structs starting at `iov`
+///
+/// ```compile_fail,E0133
+/// # use rusteron_client::*;
+/// fn check(publication: &AeronPublication, iov: &AeronIovec) {
+///     publication.offerv_fn(iov, 2, |_| 0);
+/// }
+/// ```
+fn offerv_requires_unsafe() {}
+
+/// C reads `format` as a printf format with no arguments
+///
+/// ```compile_fail,E0133
+/// # use rusteron_client::*;
+/// fn check() {
+///     Aeron::err_set(-1, c"f", c"file", 1, c"%s");
+/// }
+/// ```
+fn err_set_requires_unsafe() {}
+
+/// The key slice points into driver memory, which the driver reuses once the counter is freed
+///
+/// ```compile_fail,E0133
+/// # use rusteron_client::*;
+/// fn check(reader: &AeronCountersReader) {
+///     let _ = reader.counter_key_bytes(0);
+/// }
+/// ```
+fn counter_key_bytes_requires_unsafe() {}

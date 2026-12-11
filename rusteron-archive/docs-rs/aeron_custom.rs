@@ -38,7 +38,7 @@ impl<S: ResourceStorage<aeron_t>> Aeron<S> {
     /// Adds a handler for available counters.
     /// The client retains the handler until cleanup, including when C returns an error.
     ///
-    /// Calling this from a client callback (the conductor thread) times out and returns an error.
+    /// Calling this from a client callback (the conductor thread) times out and returns an error
     #[inline]
     pub fn add_available_counter_handler(&self, pair: &AeronAvailableCounterPair) -> Result<i32, AeronCError> {
         // SAFETY: `call` is the matching Aeron C function; since Aeron 1.54.4 its command lives on the heap
@@ -55,7 +55,7 @@ impl<S: ResourceStorage<aeron_t>> Aeron<S> {
     /// Removes a handler for available counters.
     /// Removal keeps Rust's retained handler alive until client cleanup.
     ///
-    /// Calling this from a client callback (the conductor thread) times out and returns an error.
+    /// Calling this from a client callback (the conductor thread) times out and returns an error
     #[inline]
     pub fn remove_available_counter_handler(
         &self,
@@ -75,7 +75,7 @@ impl<S: ResourceStorage<aeron_t>> Aeron<S> {
     /// Adds a handler for unavailable counters.
     /// The client retains the handler until cleanup, including when C returns an error.
     ///
-    /// Calling this from a client callback (the conductor thread) times out and returns an error.
+    /// Calling this from a client callback (the conductor thread) times out and returns an error
     #[inline]
     pub fn add_unavailable_counter_handler(
         &self,
@@ -95,7 +95,7 @@ impl<S: ResourceStorage<aeron_t>> Aeron<S> {
     /// Removes a handler for unavailable counters.
     /// Removal keeps Rust's retained handler alive until client cleanup.
     ///
-    /// Calling this from a client callback (the conductor thread) times out and returns an error.
+    /// Calling this from a client callback (the conductor thread) times out and returns an error
     #[inline]
     pub fn remove_unavailable_counter_handler(
         &self,
@@ -115,7 +115,7 @@ impl<S: ResourceStorage<aeron_t>> Aeron<S> {
     /// Adds a handler for client close.
     /// The client retains the handler until cleanup, including when C returns an error.
     ///
-    /// Calling this from a client callback (the conductor thread) times out and returns an error.
+    /// Calling this from a client callback (the conductor thread) times out and returns an error
     #[inline]
     pub fn add_close_handler(&self, pair: &AeronCloseClientPair) -> Result<i32, AeronCError> {
         // SAFETY: `call` is the matching Aeron C function; since Aeron 1.54.4 its command lives on the heap
@@ -125,7 +125,7 @@ impl<S: ResourceStorage<aeron_t>> Aeron<S> {
     /// Removes a handler for client close.
     /// Removal keeps Rust's retained handler alive until client cleanup.
     ///
-    /// Calling this from a client callback (the conductor thread) times out and returns an error.
+    /// Calling this from a client callback (the conductor thread) times out and returns an error
     #[inline]
     pub fn remove_close_handler(&self, pair: &AeronCloseClientPair) -> Result<i32, AeronCError> {
         // SAFETY: `call` is the matching Aeron C function; since Aeron 1.54.4 its command lives on the heap
@@ -607,7 +607,8 @@ impl AeronCncMetadata {
             addr: std::ptr::null_mut(),
             length: 0,
         };
-        let ctx = ManagedCResource::initialise(move |ctx| {
+        // Not `move`: C must fill the outer `mapped_file`, or `aeron_unmap` below unmaps a copy
+        let ctx = ManagedCResource::initialise(|ctx| {
             let result = unsafe {
                 aeron_cnc_map_existing_file_and_load_metadata(
                     aeron_dir.as_ptr(),
@@ -622,10 +623,18 @@ impl AeronCncMetadata {
             }
         })?;
 
-        let result = unsafe { AeronCncMetadata::from_ptr(ctx) };
+        // Unmaps even if `handler` panics, as `AeronCnc::read` closes its handle
+        struct UnmapOnDrop(aeron_mapped_file_t);
+        impl Drop for UnmapOnDrop {
+            fn drop(&mut self) {
+                // SAFETY: C mapped this file above, and nothing else unmaps it
+                unsafe { aeron_unmap(&mut self.0) };
+            }
+        }
+        let _unmap = UnmapOnDrop(mapped_file);
 
+        let result = unsafe { AeronCncMetadata::from_ptr(ctx) };
         handler(&result);
-        unsafe { aeron_unmap(&mut mapped_file as *mut aeron_mapped_file_t) };
         Ok(())
     }
 }
@@ -719,7 +728,7 @@ impl AeronSubscription {
 
     /// A retained image handle for `session_id`, or `None` when no such image exists.
     /// Same automatic-release semantics as [`Self::image_at_index`].
-    /// The same threading warning applies as for [`Self::image_at_index`].
+    /// The same threading warning applies as for [`Self::image_at_index`]
     pub fn image_by_session_id(&self, session_id: i32) -> Option<AeronImage> {
         let image = unsafe { aeron_subscription_image_by_session_id(self.get_inner(), session_id) };
         self.wrap_retained_image(image)
@@ -751,7 +760,7 @@ impl AeronSubscription {
     /// Borrow-scoped iteration over the current images, with zero retain/release bookkeeping.
     /// The borrowed [`AeronImage`] is only valid inside the closure; call
     /// [`Self::image_at_index`] / [`Self::image_by_session_id`] for a handle that outlives it.
-    /// Like the polls, it must not run on the conductor thread: it moves the image list on.
+    /// Like the polls, it must not run on the conductor thread: it moves the image list on
     pub fn for_each_image<F: FnMut(&AeronImageRef)>(&self, mut f: F) {
         unsafe {
             aeron_subscription_for_each_image(
@@ -795,20 +804,35 @@ impl std::str::FromStr for AeronUriStringBuilder {
 
 // AeronUriStringBuilder does not follow convention so manually adding Default method which calls close
 impl Default for AeronUriStringBuilder {
+    /// An empty builder, ready for `put`
+    ///
+    /// # Panics
+    /// If the allocator cannot provide the builder's parameter map
     fn default() -> Self {
         let r_constructor = ManagedCResource::<aeron_uri_string_builder_t>::new(
             move |ctx_field| {
+                // SAFETY: a zeroed builder is plain data that `init_new` overwrites
                 let inst: aeron_uri_string_builder_t = unsafe { std::mem::zeroed() };
                 let inner_ptr: *mut aeron_uri_string_builder_t = Box::into_raw(Box::new(inst));
-                unsafe { *ctx_field = inner_ptr };
-                0
+                // SAFETY: `ctx_field` is the slot `ManagedCResource` passes in, and `inner_ptr`
+                // is the live heap builder just allocated
+                unsafe {
+                    *ctx_field = inner_ptr;
+                    aeron_uri_string_builder_init_new(inner_ptr);
+                    // `init_new` returns 0 even when it could not allocate the map
+                    if (*inner_ptr).params.keys.is_null() || (*inner_ptr).params.values.is_null() {
+                        -1
+                    } else {
+                        0
+                    }
+                }
             },
             Some(Box::new(move |ctx_field| unsafe {
                 aeron_uri_string_builder_close(*ctx_field)
             })),
             true,
         )
-        .expect("should not happen");
+        .expect("allocate the URI builder's parameter map");
         Self {
             inner: CResource::new(ResourceRef::new(r_constructor)),
         }
@@ -904,11 +928,56 @@ impl Aeron {
 
 const PARSE_CSTR_ERROR_CODE: i32 = -132131;
 
+impl<S: ResourceStorage<aeron_uri_string_builder_t>> AeronUriStringBuilder<S> {
+    /// Print the URI into `buffer` with a trailing NUL
+    ///
+    /// Returns an error, and writes nothing, if `buffer` cannot hold the whole URI. Aeron C
+    /// checks no bounds after the first truncated entry and writes past the end of the buffer
+    #[inline]
+    pub fn sprint(&self, buffer: &mut [u8]) -> Result<i32, AeronCError> {
+        let builder = self.get_inner();
+        // SAFETY: the handle keeps the builder alive. An open builder owns `capacity` key and
+        // value slots, an empty slot has a null value, and every key and value is NUL-terminated
+        let needed = unsafe {
+            let params = &(*builder).params;
+            // `init_new` leaves the slots null when it cannot allocate them
+            if (*builder).closed || params.keys.is_null() || params.values.is_null() {
+                return Err(AeronCError::with_message(-1, "URI builder is closed or was never initialised"));
+            }
+            let mut needed = 1;
+            for slot in 0..params.capacity {
+                if (*params.values.add(slot)).is_null() {
+                    continue;
+                }
+                let key = &*params.keys.add(slot);
+                let value = aeron_uri_string_builder_get(builder, key.str_);
+                let value_len = if value.is_null() { 0 } else { std::ffi::CStr::from_ptr(value).count_bytes() };
+                // Same layout as aeron_uri_string_builder_sprint: `prefix:`, `aeron:media`, `?key=value`
+                needed += match std::slice::from_raw_parts(key.str_.cast::<u8>(), key.str_length) {
+                    b"__prefix" => value_len + 1,
+                    b"__media" => value_len + 6,
+                    _ => key.str_length + value_len + 2,
+                };
+            }
+            needed
+        };
+        if needed > buffer.len() {
+            return Err(AeronCError::with_message(-1, "buffer is too small for the URI"));
+        }
+        // SAFETY: the check above keeps every write C makes inside `buffer`
+        let result = unsafe { aeron_uri_string_builder_sprint(builder, buffer.as_mut_ptr().cast(), buffer.len()) };
+        if result < 0 {
+            Err(AeronCError::from_code(result))
+        } else {
+            Ok(result)
+        }
+    }
+}
+
 impl AeronUriStringBuilder {
     /// Fresh builder for an `aeron:ipc` channel.
     pub fn ipc() -> Result<Self, AeronCError> {
         let builder = AeronUriStringBuilder::default();
-        builder.init_new()?;
         builder.media(Media::Ipc)?;
         Ok(builder)
     }
@@ -916,7 +985,6 @@ impl AeronUriStringBuilder {
     /// Fresh builder for an `aeron:udp` channel with the given `endpoint` (`host:port`).
     pub fn udp(endpoint: &str) -> Result<Self, AeronCError> {
         let builder = AeronUriStringBuilder::default();
-        builder.init_new()?;
         builder.media(Media::Udp)?.endpoint(endpoint)?;
         Ok(builder)
     }
@@ -926,7 +994,6 @@ impl AeronUriStringBuilder {
     /// `Manual` for MDS subscriptions/publications, `Response` for response channels).
     pub fn udp_control(control: &str, mode: ControlMode) -> Result<Self, AeronCError> {
         let builder = AeronUriStringBuilder::default();
-        builder.init_new()?;
         builder.media(Media::Udp)?.control(control)?.control_mode(mode)?;
         Ok(builder)
     }
@@ -1309,11 +1376,9 @@ impl<S: ResourceStorage<aeron_buffer_claim_t>> AeronBufferClaim<S> {
     /// aborted, on a publication that is still open, as is its client: the claim keeps
     /// neither alive. No slice or header from another clone of this claim is in use.
     /// [`AeronClaim`] from `try_claim_owned` is the safe route: it borrows the publication
-    /// and finishes the claim once, since `commit` and `abort` take `self`.
+    /// and finishes the claim once, since `commit` and `abort` take `self`
     ///
-    /// Neither form can check the media driver's publication unblock timeout
-    /// (`publication_unblock_timeout_ns`, 15 s by default): a claim held longer may be
-    /// rewritten as padding by the driver while it is still being written
+    /// Neither form checks the media driver's publication unblock timeout, see [`AeronClaim`]
     #[inline]
     pub unsafe fn data(&mut self) -> &mut [u8] {
         if (unsafe { self.get_inner_ref() }).data.is_null() {
@@ -1549,17 +1614,12 @@ macro_rules! impl_publication_methods {
 
             /// Zero-copy claim returning a RAII [`AeronClaim`] that is auto-aborted on
             /// drop unless explicitly committed or aborted. [`AeronClaim::commit`] and
-            /// [`AeronClaim::abort`] take `self`, so a claim finishes once and is gone.
+            /// [`AeronClaim::abort`] take `self`, so a claim finishes once and is gone
             ///
-            /// The media driver's publication unblock timeout (15 s by default) is not
-            /// enforced: a claim held across a pause longer than that, such as a stopped thread
-            /// or a debugger, can be reclaimed by the driver as padding, and a write after that
-            /// races it. A pause is not needed: a claim held longer than that while this thread
-            /// keeps publishing lets the driver pad it and the log wrap, so a later claim can
-            /// cover the same bytes and two live `&mut [u8]` alias. Commit or abort the claim
-            /// promptly, well inside the timeout. The `unsafe` fast route is the raw
-            /// [`AeronBufferClaim`] with `try_claim_raw`, whose `data`, `commit`, `abort` and
-            /// `frame_header_mut` leave every check to you
+            /// Commit or abort the claim promptly: [`AeronClaim`] explains what the media
+            /// driver's publication unblock timeout does to a claim held too long. The `unsafe`
+            /// fast route is the raw [`AeronBufferClaim`] with `try_claim_raw`, whose `data`,
+            /// `commit`, `abort` and `frame_header_mut` leave every check to you
             #[inline]
             pub fn try_claim_owned(&self, length: usize) -> Result<AeronClaim<'_>, AeronOfferError> {
                 let mut claim = std::mem::MaybeUninit::<aeron_buffer_claim_t>::uninit();
@@ -1724,7 +1784,7 @@ impl<S: ResourceStorage<aeron_exclusive_publication_t>> AeronExclusivePublicatio
 
 impl<S: OwnerThread<aeron_subscription_t>> AeronSubscription<S> {
     /// High-level connection state derived from the subscription handle. Like
-    /// `is_connected`, it must not run on the conductor thread.
+    /// `is_connected`, it must not run on the conductor thread
     #[inline]
     pub fn status(&self) -> AeronStatus {
         if self.is_closed() {
@@ -1740,7 +1800,7 @@ impl<S: OwnerThread<aeron_subscription_t>> AeronSubscription<S> {
 impl<S: ResourceStorage<aeron_subscription_t>> AeronSubscription<S> {
     /// Accessor for the channel, backed by [`Self::get_constants`] (the generated `stream_id`
     /// and `registration_id` forwarders skip pointer fields). For a hot loop, call
-    /// [`Self::get_constants`] once and reuse the returned [`AeronSubscriptionConstants`].
+    /// [`Self::get_constants`] once and reuse the returned [`AeronSubscriptionConstants`]
     #[inline]
     pub fn channel(&self) -> Result<String, AeronCError> {
         self.get_constants().map(|c| c.channel().to_string())
@@ -2302,36 +2362,41 @@ macro_rules! owned_assembler {
         $(#[$doc])*
         pub struct $name<T> {
             native: std::ptr::NonNull<$native>,
-            handler: Box<T>,
+            // Not a `Box`: C keeps this pointer, and reborrowing a `Box` would invalidate it
+            handler: std::ptr::NonNull<T>,
+            _owns: std::marker::PhantomData<T>,
             _local: std::marker::PhantomData<std::rc::Rc<()>>,
         }
 
         impl<T: $callback> $name<T> {
             pub fn new(handler: T) -> Result<Self, AeronCError> {
-                let mut handler = Box::new(handler);
+                let handler = std::ptr::NonNull::from(Box::leak(Box::new(handler)));
                 let mut native = std::ptr::null_mut();
                 // SAFETY: the callback stays at a stable address until after native
                 // cleanup. The delegate catches panics before returning through C.
-                let result = unsafe { $create(&mut native, Some($catch::<T>), (&mut *handler as *mut T).cast()) };
-                if result < 0 {
-                    return Err(AeronCError::from_code(result));
-                }
-                let native = std::ptr::NonNull::new(native).ok_or_else(|| AeronCError::from_code(-1))?;
-                Ok(Self { native, handler, _local: std::marker::PhantomData })
+                let result = unsafe { $create(&mut native, Some($catch::<T>), handler.as_ptr().cast()) };
+                let Some(native) = std::ptr::NonNull::new(native).filter(|_| result >= 0) else {
+                    // SAFETY: C failed, so it holds no pointer to the handler
+                    drop(unsafe { Box::from_raw(handler.as_ptr()) });
+                    return Err(AeronCError::from_code(result.min(-1)));
+                };
+                Ok(Self { native, handler, _owns: std::marker::PhantomData, _local: std::marker::PhantomData })
             }
 
             /// Read callback state between polls.
             pub fn handler(&self) -> &T {
-                &self.handler
+                // SAFETY: C only uses the handler inside `poll`, which needs `&mut self`
+                unsafe { self.handler.as_ref() }
             }
 
             /// Change callback state between polls.
             pub fn handler_mut(&mut self) -> &mut T {
-                &mut self.handler
+                // SAFETY: as in `handler`, and `&mut self` makes this the only reference
+                unsafe { self.handler.as_mut() }
             }
 
             /// Poll and call the handler with complete messages. A handle lent to a callback
-            /// on the conductor thread cannot poll.
+            /// on the conductor thread cannot poll
             #[inline]
             pub fn poll<S: OwnerThread<$target_native>>(
                 &mut self,
@@ -2344,9 +2409,11 @@ macro_rules! owned_assembler {
 
         impl<T> Drop for $name<T> {
             fn drop(&mut self) {
-                // SAFETY: this is the only owner. The callback is still alive here.
+                // SAFETY: this is the only owner. The callback is still alive here, and C
+                // drops its pointer to it in delete, so the handler is freed after
                 unsafe {
                     $delete(self.native.as_ptr());
+                    drop(Box::from_raw(self.handler.as_ptr()));
                 }
             }
         }

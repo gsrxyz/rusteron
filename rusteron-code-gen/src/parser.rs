@@ -247,6 +247,7 @@ fn process_c_method(
                             },
                             arguments: process_types(args.clone(), Some(handler_names)),
                             docs: docs.clone(),
+                            variadic: f.sig.variadic.is_some(),
                         });
                     }
                     None => methods.push(Method {
@@ -259,6 +260,7 @@ fn process_c_method(
                         },
                         arguments: process_types(args.clone(), Some(handler_names)),
                         docs: docs.clone(),
+                        variadic: f.sig.variadic.is_some(),
                     }),
                 }
             }

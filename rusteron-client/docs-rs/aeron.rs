@@ -1,4 +1,3 @@
-
 type aeron_client_registering_resource_t = aeron_client_registering_resource_stct;
 unsafe impl NativeResource for aeron_agent_runner_t {
     type Policy = LocalResource;
@@ -99,7 +98,7 @@ impl AeronAgentRunner<CResource<aeron_agent_runner_t>> {
     #[doc = r" Creates zeroed native storage on the heap."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_heap() -> Self {
         let resource = ManagedCResource::<aeron_agent_runner_t>::new(
             move |ctx_field| {
@@ -125,7 +124,7 @@ impl AeronAgentRunner<CResource<aeron_agent_runner_t>> {
     #[doc = r" Creates zeroed native storage inline."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_stack() -> AeronAgentRunner<Inline<aeron_agent_runner_t>> {
         #[cfg(feature = "extra-logging")]
         log::debug!(
@@ -3195,7 +3194,7 @@ impl AeronAsyncAddCounter<CResource<aeron_async_add_counter_t>> {
     #[doc = r" Creates zeroed native storage on the heap."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_heap() -> Self {
         let resource = ManagedCResource::<aeron_async_add_counter_t>::new(
             move |ctx_field| {
@@ -3221,7 +3220,7 @@ impl AeronAsyncAddCounter<CResource<aeron_async_add_counter_t>> {
     #[doc = r" Creates zeroed native storage inline."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_stack() -> AeronAsyncAddCounter<Inline<aeron_async_add_counter_t>> {
         #[cfg(feature = "extra-logging")]
         log::debug!(
@@ -3614,7 +3613,7 @@ impl AeronAsyncAddExclusivePublication<CResource<aeron_async_add_exclusive_publi
     #[doc = r" Creates zeroed native storage on the heap."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_heap() -> Self {
         let resource = ManagedCResource::<aeron_async_add_exclusive_publication_t>::new(
             move |ctx_field| {
@@ -3640,7 +3639,7 @@ impl AeronAsyncAddExclusivePublication<CResource<aeron_async_add_exclusive_publi
     #[doc = r" Creates zeroed native storage inline."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_stack()
     -> AeronAsyncAddExclusivePublication<Inline<aeron_async_add_exclusive_publication_t>> {
         #[cfg(feature = "extra-logging")]
@@ -4033,7 +4032,7 @@ impl AeronAsyncAddPublication<CResource<aeron_async_add_publication_t>> {
     #[doc = r" Creates zeroed native storage on the heap."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_heap() -> Self {
         let resource = ManagedCResource::<aeron_async_add_publication_t>::new(
             move |ctx_field| {
@@ -4059,7 +4058,7 @@ impl AeronAsyncAddPublication<CResource<aeron_async_add_publication_t>> {
     #[doc = r" Creates zeroed native storage inline."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_stack() -> AeronAsyncAddPublication<Inline<aeron_async_add_publication_t>> {
         #[cfg(feature = "extra-logging")]
         log::debug!(
@@ -4437,7 +4436,7 @@ impl AeronAsyncAddSubscription<CResource<aeron_async_add_subscription_t>> {
     #[doc = r" Creates zeroed native storage on the heap."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_heap() -> Self {
         let resource = ManagedCResource::<aeron_async_add_subscription_t>::new(
             move |ctx_field| {
@@ -4463,7 +4462,7 @@ impl AeronAsyncAddSubscription<CResource<aeron_async_add_subscription_t>> {
     #[doc = r" Creates zeroed native storage inline."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_stack() -> AeronAsyncAddSubscription<Inline<aeron_async_add_subscription_t>> {
         #[cfg(feature = "extra-logging")]
         log::debug!(
@@ -5673,7 +5672,7 @@ impl AeronAsyncGetNextAvailableSessionId<CResource<aeron_async_get_next_availabl
     #[doc = r" Creates zeroed native storage on the heap."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_heap() -> Self {
         let resource = ManagedCResource::<aeron_async_get_next_available_session_id_t>::new(
             move |ctx_field| {
@@ -5699,7 +5698,7 @@ impl AeronAsyncGetNextAvailableSessionId<CResource<aeron_async_get_next_availabl
     #[doc = r" Creates zeroed native storage inline."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_stack()
     -> AeronAsyncGetNextAvailableSessionId<Inline<aeron_async_get_next_available_session_id_t>> {
         #[cfg(feature = "extra-logging")]
@@ -5940,7 +5939,7 @@ impl<S: ResourceStorage<aeron_buffer_claim_t>> AeronBufferClaim<S> {
     #[doc = ""]
     #[doc = " \n# Return\n 0 for success or -1 for error."]
     #[doc = "# Safety"]
-    #[doc = "C follows the pointers stored in this struct, which keeps nothing alive. They must come from the successful native call that filled it, and that handle and its client must still be open: closing either unmaps the buffer. The claim must not be finished yet. Zeroed, stale or finished storage is undefined behaviour, even through a clone. No slice or header from `data` or `frame_header_mut`, of this struct or a clone, may be in use during the call. Prefer a lifetime-bound form, such as `try_claim_owned`, where there is one."]
+    #[doc = "C follows the pointers stored in this struct, which keeps nothing alive. They must come from the successful native call that filled it, and that handle and its client must still be open: closing either unmaps the buffer. The claim must not be finished yet. Zeroed, stale or finished storage is undefined behaviour, even through a clone: Aeron C does not empty the claim after a finish, so `abort` on a claim that was never filled writes through a null header and crashes, and a second `commit` or `abort` rewrites the old frame, which may by then hold a newer message. A claim may be reused, but only after another successful `try_claim`. No slice or header from `data` or `frame_header_mut`, of this struct or a clone, may be in use during the call. Prefer a lifetime-bound form, such as `try_claim_owned`, where there is one."]
     pub unsafe fn commit(&self) -> Result<i32, AeronCError> {
         unsafe {
             #[cfg(feature = "log-c-bindings")]
@@ -5964,7 +5963,7 @@ impl<S: ResourceStorage<aeron_buffer_claim_t>> AeronBufferClaim<S> {
     #[doc = ""]
     #[doc = " \n# Return\n 0 for success or -1 for error."]
     #[doc = "# Safety"]
-    #[doc = "C follows the pointers stored in this struct, which keeps nothing alive. They must come from the successful native call that filled it, and that handle and its client must still be open: closing either unmaps the buffer. The claim must not be finished yet. Zeroed, stale or finished storage is undefined behaviour, even through a clone. No slice or header from `data` or `frame_header_mut`, of this struct or a clone, may be in use during the call. Prefer a lifetime-bound form, such as `try_claim_owned`, where there is one."]
+    #[doc = "C follows the pointers stored in this struct, which keeps nothing alive. They must come from the successful native call that filled it, and that handle and its client must still be open: closing either unmaps the buffer. The claim must not be finished yet. Zeroed, stale or finished storage is undefined behaviour, even through a clone: Aeron C does not empty the claim after a finish, so `abort` on a claim that was never filled writes through a null header and crashes, and a second `commit` or `abort` rewrites the old frame, which may by then hold a newer message. A claim may be reused, but only after another successful `try_claim`. No slice or header from `data` or `frame_header_mut`, of this struct or a clone, may be in use during the call. Prefer a lifetime-bound form, such as `try_claim_owned`, where there is one."]
     pub unsafe fn abort(&self) -> Result<i32, AeronCError> {
         unsafe {
             #[cfg(feature = "log-c-bindings")]
@@ -6918,7 +6917,7 @@ impl AeronCnc<CResource<aeron_cnc_t>> {
     #[doc = r" Creates zeroed native storage on the heap."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_heap() -> Self {
         let resource = ManagedCResource::<aeron_cnc_t>::new(
             move |ctx_field| {
@@ -6941,7 +6940,7 @@ impl AeronCnc<CResource<aeron_cnc_t>> {
     #[doc = r" Creates zeroed native storage inline."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_stack() -> AeronCnc<Inline<aeron_cnc_t>> {
         #[cfg(feature = "extra-logging")]
         log::debug!("creating zeroed empty resource on stack {}", stringify!(aeron_cnc_t));
@@ -10095,7 +10094,7 @@ impl AeronCountersReaderBuffers<CResource<aeron_counters_reader_buffers_t>> {
     #[doc = r" Creates zeroed native storage on the heap."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_heap() -> Self {
         let resource = ManagedCResource::<aeron_counters_reader_buffers_t>::new(
             move |ctx_field| {
@@ -10121,7 +10120,7 @@ impl AeronCountersReaderBuffers<CResource<aeron_counters_reader_buffers_t>> {
     #[doc = r" Creates zeroed native storage inline."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_stack() -> AeronCountersReaderBuffers<Inline<aeron_counters_reader_buffers_t>> {
         #[cfg(feature = "extra-logging")]
         log::debug!(
@@ -10797,7 +10796,11 @@ impl<S: ResourceStorage<aeron_counters_reader_t>> AeronCountersReader<S> {
         }
     }
     #[inline]
-    pub fn aeron_local_sockaddr_find_addrs(
+    #[doc = "# Safety"]
+    #[doc = "C treats the struct argument as the first of an array as long as the count that follows it. The reference must point into an array of at least that many initialised structs, otherwise C reads or writes past it."]
+    #[doc = "# Safety"]
+    #[doc = "C reads or writes as many bytes through the pointer as the length argument named after it says, and the wrapper does not check that the referenced value is that long. The length must not exceed the size of the value it describes."]
+    pub unsafe fn aeron_local_sockaddr_find_addrs(
         &self,
         channel_status_indicator_id: i32,
         address_vec: &AeronIovec,
@@ -11710,7 +11713,9 @@ impl<S: ResourceStorage<aeron_exclusive_publication_t>> AeronExclusivePublicatio
     #[doc = " \n - `iovcnt` of the number of vectors"]
     #[doc = " \n - `reserved_value_supplier` to use for setting the reserved value field or NULL."]
     #[doc = " \n# Return\n the new stream position otherwise a negative error value."]
-    pub fn offerv<
+    #[doc = "# Safety"]
+    #[doc = "C treats the struct argument as the first of an array as long as the count that follows it. The reference must point into an array of at least that many initialised structs, otherwise C reads or writes past it."]
+    pub unsafe fn offerv<
         AeronReservedValueSupplierHandlerImpl: AeronReservedValueSupplierCallback,
         AeronReservedValueSupplierHandlerImplPolicy: CallbackPolicy,
     >(
@@ -11775,6 +11780,8 @@ impl<S: ResourceStorage<aeron_exclusive_publication_t>> AeronExclusivePublicatio
     #[doc = " \n - `iovcnt` of the number of vectors"]
     #[doc = " \n - `reserved_value_supplier` to use for setting the reserved value field or NULL."]
     #[doc = " \n# Return\n the new stream position otherwise a negative error value."]
+    #[doc = "# Safety"]
+    #[doc = "C treats the struct argument as the first of an array as long as the count that follows it. The reference must point into an array of at least that many initialised structs, otherwise C reads or writes past it."]
     #[doc = r""]
     #[doc = r" Stack-borrowed closure variant. The `FnMut` closure lives on the caller's"]
     #[doc = r" stack and is borrowed for this call only. The callback fires synchronously,"]
@@ -11786,7 +11793,7 @@ impl<S: ResourceStorage<aeron_exclusive_publication_t>> AeronExclusivePublicatio
     #[doc = r""]
     #[doc = r" A panic in the closure is caught so the C call can finish, then passed to"]
     #[doc = r" the caller once it returns"]
-    pub fn offerv_fn<AeronReservedValueSupplierHandlerImpl: FnMut(&mut [u8]) -> i64>(
+    pub unsafe fn offerv_fn<AeronReservedValueSupplierHandlerImpl: FnMut(&mut [u8]) -> i64>(
         &self,
         iov: &AeronIovec,
         iovcnt: usize,
@@ -12171,7 +12178,11 @@ impl<S: ResourceStorage<aeron_exclusive_publication_t>> AeronExclusivePublicatio
     #[doc = "# Parameters\n \n - `address_vec` to hold the received addresses"]
     #[doc = " \n - `address_vec_len` available length of the vector to hold the addresses"]
     #[doc = " \n# Return\n number of addresses found or -1 if there is an error."]
-    pub fn local_sockaddrs(&self, address_vec: &AeronIovec, address_vec_len: usize) -> Result<i32, AeronCError> {
+    #[doc = "# Safety"]
+    #[doc = "C treats the struct argument as the first of an array as long as the count that follows it. The reference must point into an array of at least that many initialised structs, otherwise C reads or writes past it."]
+    #[doc = "# Safety"]
+    #[doc = "C reads or writes as many bytes through the pointer as the length argument named after it says, and the wrapper does not check that the referenced value is that long. The length must not exceed the size of the value it describes."]
+    pub unsafe fn local_sockaddrs(&self, address_vec: &AeronIovec, address_vec_len: usize) -> Result<i32, AeronCError> {
         unsafe {
             #[cfg(feature = "log-c-bindings")]
             log::info!(
@@ -12673,7 +12684,7 @@ impl AeronHeader<CResource<aeron_header_t>> {
     #[doc = r" Creates zeroed native storage on the heap."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_heap() -> Self {
         let resource = ManagedCResource::<aeron_header_t>::new(
             move |ctx_field| {
@@ -12696,7 +12707,7 @@ impl AeronHeader<CResource<aeron_header_t>> {
     #[doc = r" Creates zeroed native storage inline."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_stack() -> AeronHeader<Inline<aeron_header_t>> {
         #[cfg(feature = "extra-logging")]
         log::debug!("creating zeroed empty resource on stack {}", stringify!(aeron_header_t));
@@ -13477,7 +13488,7 @@ impl AeronIdleStrategy<CResource<aeron_idle_strategy_t>> {
     #[doc = r" Creates zeroed native storage on the heap."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_heap() -> Self {
         let resource = ManagedCResource::<aeron_idle_strategy_t>::new(
             move |ctx_field| {
@@ -13503,7 +13514,7 @@ impl AeronIdleStrategy<CResource<aeron_idle_strategy_t>> {
     #[doc = r" Creates zeroed native storage inline."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_stack() -> AeronIdleStrategy<Inline<aeron_idle_strategy_t>> {
         #[cfg(feature = "extra-logging")]
         log::debug!(
@@ -13802,7 +13813,7 @@ impl AeronImageConstants<CResource<aeron_image_constants_t>> {
     #[doc = r" Creates zeroed native storage on the heap."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_heap() -> Self {
         let resource = ManagedCResource::<aeron_image_constants_t>::new(
             move |ctx_field| {
@@ -13828,7 +13839,7 @@ impl AeronImageConstants<CResource<aeron_image_constants_t>> {
     #[doc = r" Creates zeroed native storage inline."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_stack() -> AeronImageConstants<Inline<aeron_image_constants_t>> {
         #[cfg(feature = "extra-logging")]
         log::debug!(
@@ -14015,11 +14026,11 @@ pub struct AeronImage<S: ResourceStorage<aeron_image_t> = LiveCResource<aeron_im
 #[doc = r" Non-owning form used in callbacks and lifetime-bound getters."]
 pub type AeronImageRef = AeronImage<Borrowed<aeron_image_t>>;
 #[doc = r" Form lent to callbacks that run on the client conductor thread, and to values"]
-#[doc = r" read from it. It has only the methods that are safe there."]
+#[doc = r" read from it. It has only the methods that are safe there"]
 #[doc = r""]
 #[doc = r" Why: `image_count`, `is_connected` and the image-list walks mark the newest image"]
 #[doc = r" list as seen, which lets the conductor free the list a concurrent `poll` is still"]
-#[doc = r" reading (a use-after-free in Aeron C), so this form omits them."]
+#[doc = r" reading (a use-after-free in Aeron C), so this form omits them"]
 pub type AeronImageLent<'a> = AeronImage<Lent<'a, aeron_image_t>>;
 impl<S: ResourceStorage<aeron_image_t>> resource_sealed::Handle for AeronImage<S> {}
 impl<S: ResourceStorage<aeron_image_t>> ResourceHandle for AeronImage<S> {
@@ -15037,7 +15048,7 @@ impl AeronIovec<CResource<aeron_iovec_t>> {
     #[doc = r" Creates zeroed native storage on the heap."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_heap() -> Self {
         let resource = ManagedCResource::<aeron_iovec_t>::new(
             move |ctx_field| {
@@ -15060,7 +15071,7 @@ impl AeronIovec<CResource<aeron_iovec_t>> {
     #[doc = r" Creates zeroed native storage inline."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_stack() -> AeronIovec<Inline<aeron_iovec_t>> {
         #[cfg(feature = "extra-logging")]
         log::debug!("creating zeroed empty resource on stack {}", stringify!(aeron_iovec_t));
@@ -15283,7 +15294,7 @@ impl AeronIpcChannelParams<CResource<aeron_ipc_channel_params_t>> {
     #[doc = r" Creates zeroed native storage on the heap."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_heap() -> Self {
         let resource = ManagedCResource::<aeron_ipc_channel_params_t>::new(
             move |ctx_field| {
@@ -15309,7 +15320,7 @@ impl AeronIpcChannelParams<CResource<aeron_ipc_channel_params_t>> {
     #[doc = r" Creates zeroed native storage inline."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_stack() -> AeronIpcChannelParams<Inline<aeron_ipc_channel_params_t>> {
         #[cfg(feature = "extra-logging")]
         log::debug!(
@@ -16527,7 +16538,7 @@ impl AeronLossReporter<CResource<aeron_loss_reporter_t>> {
     #[doc = r" Creates zeroed native storage on the heap."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_heap() -> Self {
         let resource = ManagedCResource::<aeron_loss_reporter_t>::new(
             move |ctx_field| {
@@ -16553,7 +16564,7 @@ impl AeronLossReporter<CResource<aeron_loss_reporter_t>> {
     #[doc = r" Creates zeroed native storage inline."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_stack() -> AeronLossReporter<Inline<aeron_loss_reporter_t>> {
         #[cfg(feature = "extra-logging")]
         log::debug!(
@@ -16982,7 +16993,7 @@ impl AeronMappedBuffer<CResource<aeron_mapped_buffer_t>> {
     #[doc = r" Creates zeroed native storage on the heap."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_heap() -> Self {
         let resource = ManagedCResource::<aeron_mapped_buffer_t>::new(
             move |ctx_field| {
@@ -17008,7 +17019,7 @@ impl AeronMappedBuffer<CResource<aeron_mapped_buffer_t>> {
     #[doc = r" Creates zeroed native storage inline."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_stack() -> AeronMappedBuffer<Inline<aeron_mapped_buffer_t>> {
         #[cfg(feature = "extra-logging")]
         log::debug!(
@@ -17223,7 +17234,7 @@ impl AeronMappedFile<CResource<aeron_mapped_file_t>> {
     #[doc = r" Creates zeroed native storage on the heap."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_heap() -> Self {
         let resource = ManagedCResource::<aeron_mapped_file_t>::new(
             move |ctx_field| {
@@ -17249,7 +17260,7 @@ impl AeronMappedFile<CResource<aeron_mapped_file_t>> {
     #[doc = r" Creates zeroed native storage inline."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_stack() -> AeronMappedFile<Inline<aeron_mapped_file_t>> {
         #[cfg(feature = "extra-logging")]
         log::debug!(
@@ -17563,7 +17574,7 @@ impl AeronMappedRawLog<CResource<aeron_mapped_raw_log_t>> {
     #[doc = r" Creates zeroed native storage on the heap."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_heap() -> Self {
         let resource = ManagedCResource::<aeron_mapped_raw_log_t>::new(
             move |ctx_field| {
@@ -17589,7 +17600,7 @@ impl AeronMappedRawLog<CResource<aeron_mapped_raw_log_t>> {
     #[doc = r" Creates zeroed native storage inline."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_stack() -> AeronMappedRawLog<Inline<aeron_mapped_raw_log_t>> {
         #[cfg(feature = "extra-logging")]
         log::debug!(
@@ -18168,7 +18179,7 @@ impl AeronAvailableCounterPair<CResource<aeron_on_available_counter_pair_t>> {
     #[doc = r" Creates zeroed native storage on the heap."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_heap() -> Self {
         let resource = ManagedCResource::<aeron_on_available_counter_pair_t>::new(
             move |ctx_field| {
@@ -18194,7 +18205,7 @@ impl AeronAvailableCounterPair<CResource<aeron_on_available_counter_pair_t>> {
     #[doc = r" Creates zeroed native storage inline."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_stack() -> AeronAvailableCounterPair<Inline<aeron_on_available_counter_pair_t>> {
         #[cfg(feature = "extra-logging")]
         log::debug!(
@@ -18420,7 +18431,7 @@ impl AeronCloseClientPair<CResource<aeron_on_close_client_pair_t>> {
     #[doc = r" Creates zeroed native storage on the heap."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_heap() -> Self {
         let resource = ManagedCResource::<aeron_on_close_client_pair_t>::new(
             move |ctx_field| {
@@ -18446,7 +18457,7 @@ impl AeronCloseClientPair<CResource<aeron_on_close_client_pair_t>> {
     #[doc = r" Creates zeroed native storage inline."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_stack() -> AeronCloseClientPair<Inline<aeron_on_close_client_pair_t>> {
         #[cfg(feature = "extra-logging")]
         log::debug!(
@@ -18678,7 +18689,7 @@ impl AeronUnavailableCounterPair<CResource<aeron_on_unavailable_counter_pair_t>>
     #[doc = r" Creates zeroed native storage on the heap."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_heap() -> Self {
         let resource = ManagedCResource::<aeron_on_unavailable_counter_pair_t>::new(
             move |ctx_field| {
@@ -18704,7 +18715,7 @@ impl AeronUnavailableCounterPair<CResource<aeron_on_unavailable_counter_pair_t>>
     #[doc = r" Creates zeroed native storage inline."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_stack() -> AeronUnavailableCounterPair<Inline<aeron_on_unavailable_counter_pair_t>> {
         #[cfg(feature = "extra-logging")]
         log::debug!(
@@ -19982,7 +19993,9 @@ impl<S: ResourceStorage<aeron_publication_t>> AeronPublication<S> {
     #[doc = " \n - `iovcnt` of the number of vectors"]
     #[doc = " \n - `reserved_value_supplier` to use for setting the reserved value field or NULL."]
     #[doc = " \n# Return\n the new stream position otherwise a negative error value."]
-    pub fn offerv<
+    #[doc = "# Safety"]
+    #[doc = "C treats the struct argument as the first of an array as long as the count that follows it. The reference must point into an array of at least that many initialised structs, otherwise C reads or writes past it."]
+    pub unsafe fn offerv<
         AeronReservedValueSupplierHandlerImpl: AeronReservedValueSupplierCallback,
         AeronReservedValueSupplierHandlerImplPolicy: CallbackPolicy,
     >(
@@ -20047,6 +20060,8 @@ impl<S: ResourceStorage<aeron_publication_t>> AeronPublication<S> {
     #[doc = " \n - `iovcnt` of the number of vectors"]
     #[doc = " \n - `reserved_value_supplier` to use for setting the reserved value field or NULL."]
     #[doc = " \n# Return\n the new stream position otherwise a negative error value."]
+    #[doc = "# Safety"]
+    #[doc = "C treats the struct argument as the first of an array as long as the count that follows it. The reference must point into an array of at least that many initialised structs, otherwise C reads or writes past it."]
     #[doc = r""]
     #[doc = r" Stack-borrowed closure variant. The `FnMut` closure lives on the caller's"]
     #[doc = r" stack and is borrowed for this call only. The callback fires synchronously,"]
@@ -20058,7 +20073,7 @@ impl<S: ResourceStorage<aeron_publication_t>> AeronPublication<S> {
     #[doc = r""]
     #[doc = r" A panic in the closure is caught so the C call can finish, then passed to"]
     #[doc = r" the caller once it returns"]
-    pub fn offerv_fn<AeronReservedValueSupplierHandlerImpl: FnMut(&mut [u8]) -> i64>(
+    pub unsafe fn offerv_fn<AeronReservedValueSupplierHandlerImpl: FnMut(&mut [u8]) -> i64>(
         &self,
         iov: &AeronIovec,
         iovcnt: usize,
@@ -20357,7 +20372,11 @@ impl<S: ResourceStorage<aeron_publication_t>> AeronPublication<S> {
     #[doc = " \n - `address_vec_len` available length of the vector to hold the addresses"]
     #[doc = " \n# Return\n number of addresses found or -1 if there is an error."]
     #[doc = " @see aeron_subscription_local_sockaddrs"]
-    pub fn local_sockaddrs(&self, address_vec: &AeronIovec, address_vec_len: usize) -> Result<i32, AeronCError> {
+    #[doc = "# Safety"]
+    #[doc = "C treats the struct argument as the first of an array as long as the count that follows it. The reference must point into an array of at least that many initialised structs, otherwise C reads or writes past it."]
+    #[doc = "# Safety"]
+    #[doc = "C reads or writes as many bytes through the pointer as the length argument named after it says, and the wrapper does not check that the referenced value is that long. The length must not exceed the size of the value it describes."]
+    pub unsafe fn local_sockaddrs(&self, address_vec: &AeronIovec, address_vec_len: usize) -> Result<i32, AeronCError> {
         unsafe {
             #[cfg(feature = "log-c-bindings")]
             log::info!(
@@ -23043,7 +23062,7 @@ impl AeronStrToPtrHashMap<CResource<aeron_str_to_ptr_hash_map_t>> {
     #[doc = r" Creates zeroed native storage on the heap."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_heap() -> Self {
         let resource = ManagedCResource::<aeron_str_to_ptr_hash_map_t>::new(
             move |ctx_field| {
@@ -23069,7 +23088,7 @@ impl AeronStrToPtrHashMap<CResource<aeron_str_to_ptr_hash_map_t>> {
     #[doc = r" Creates zeroed native storage inline."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_stack() -> AeronStrToPtrHashMap<Inline<aeron_str_to_ptr_hash_map_t>> {
         #[cfg(feature = "extra-logging")]
         log::debug!(
@@ -23331,7 +23350,7 @@ impl AeronSubscriptionConstants<CResource<aeron_subscription_constants_t>> {
     #[doc = r" Creates zeroed native storage on the heap."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_heap() -> Self {
         let resource = ManagedCResource::<aeron_subscription_constants_t>::new(
             move |ctx_field| {
@@ -23357,7 +23376,7 @@ impl AeronSubscriptionConstants<CResource<aeron_subscription_constants_t>> {
     #[doc = r" Creates zeroed native storage inline."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_stack() -> AeronSubscriptionConstants<Inline<aeron_subscription_constants_t>> {
         #[cfg(feature = "extra-logging")]
         log::debug!(
@@ -23532,11 +23551,11 @@ pub struct AeronSubscription<S: ResourceStorage<aeron_subscription_t> = LiveCRes
 #[doc = r" Non-owning form used in callbacks and lifetime-bound getters."]
 pub type AeronSubscriptionRef = AeronSubscription<Borrowed<aeron_subscription_t>>;
 #[doc = r" Form lent to callbacks that run on the client conductor thread, and to values"]
-#[doc = r" read from it. It has only the methods that are safe there."]
+#[doc = r" read from it. It has only the methods that are safe there"]
 #[doc = r""]
 #[doc = r" Why: `image_count`, `is_connected` and the image-list walks mark the newest image"]
 #[doc = r" list as seen, which lets the conductor free the list a concurrent `poll` is still"]
-#[doc = r" reading (a use-after-free in Aeron C), so this form omits them."]
+#[doc = r" reading (a use-after-free in Aeron C), so this form omits them"]
 pub type AeronSubscriptionLent<'a> = AeronSubscription<Lent<'a, aeron_subscription_t>>;
 impl<S: ResourceStorage<aeron_subscription_t>> resource_sealed::Handle for AeronSubscription<S> {}
 impl<S: ResourceStorage<aeron_subscription_t>> ResourceHandle for AeronSubscription<S> {
@@ -24148,7 +24167,11 @@ impl<S: ResourceStorage<aeron_subscription_t>> AeronSubscription<S> {
     #[doc = "# Parameters\n \n - `address_vec` to hold the received addresses"]
     #[doc = " \n - `address_vec_len` available length of the vector to hold the addresses"]
     #[doc = " \n# Return\n number of addresses found or -1 if there is an error."]
-    pub fn local_sockaddrs(&self, address_vec: &AeronIovec, address_vec_len: usize) -> Result<i32, AeronCError> {
+    #[doc = "# Safety"]
+    #[doc = "C treats the struct argument as the first of an array as long as the count that follows it. The reference must point into an array of at least that many initialised structs, otherwise C reads or writes past it."]
+    #[doc = "# Safety"]
+    #[doc = "C reads or writes as many bytes through the pointer as the length argument named after it says, and the wrapper does not check that the referenced value is that long. The length must not exceed the size of the value it describes."]
+    pub unsafe fn local_sockaddrs(&self, address_vec: &AeronIovec, address_vec_len: usize) -> Result<i32, AeronCError> {
         unsafe {
             #[cfg(feature = "log-c-bindings")]
             log::info!(
@@ -24558,6 +24581,8 @@ impl Aeron {
     #[doc = "Global file writing method, allows for interposition"]
     #[doc = "# Safety"]
     #[doc = "Raw pointer arguments must have the size, alignment, initialization and lifetime required by the native function. Writable pointers require exclusive access. Keep any retained pointers valid until native cleanup."]
+    #[doc = "# Safety"]
+    #[doc = "C reads one argument for each conversion in `format`, and this wrapper passes none. `format` must contain no conversions (`%%` is fine), otherwise C reads arguments that were never passed."]
     pub unsafe fn fprintf(
         src_: &std::ffi::CStr,
         line_: u64,
@@ -25137,7 +25162,9 @@ impl Aeron {
         }
     }
     #[inline]
-    pub fn err_set(
+    #[doc = "# Safety"]
+    #[doc = "C reads one argument for each conversion in `format`, and this wrapper passes none. `format` must contain no conversions (`%%` is fine), otherwise C reads arguments that were never passed."]
+    pub unsafe fn err_set(
         errcode: ::std::os::raw::c_int,
         function: &std::ffi::CStr,
         filename: &std::ffi::CStr,
@@ -25171,7 +25198,9 @@ impl Aeron {
         }
     }
     #[inline]
-    pub fn err_append(
+    #[doc = "# Safety"]
+    #[doc = "C reads one argument for each conversion in `format`, and this wrapper passes none. `format` must contain no conversions (`%%` is fine), otherwise C reads arguments that were never passed."]
+    pub unsafe fn err_append(
         function: &std::ffi::CStr,
         filename: &std::ffi::CStr,
         line_number: ::std::os::raw::c_int,
@@ -26771,7 +26800,7 @@ impl AeronUdpChannelParams<CResource<aeron_udp_channel_params_t>> {
     #[doc = r" Creates zeroed native storage on the heap."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_heap() -> Self {
         let resource = ManagedCResource::<aeron_udp_channel_params_t>::new(
             move |ctx_field| {
@@ -26797,7 +26826,7 @@ impl AeronUdpChannelParams<CResource<aeron_udp_channel_params_t>> {
     #[doc = r" Creates zeroed native storage inline."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_stack() -> AeronUdpChannelParams<Inline<aeron_udp_channel_params_t>> {
         #[cfg(feature = "extra-logging")]
         log::debug!(
@@ -27352,7 +27381,7 @@ impl AeronUriParams<CResource<aeron_uri_params_t>> {
     #[doc = r" Creates zeroed native storage on the heap."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_heap() -> Self {
         let resource = ManagedCResource::<aeron_uri_params_t>::new(
             move |ctx_field| {
@@ -27378,7 +27407,7 @@ impl AeronUriParams<CResource<aeron_uri_params_t>> {
     #[doc = r" Creates zeroed native storage inline."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_stack() -> AeronUriParams<Inline<aeron_uri_params_t>> {
         #[cfg(feature = "extra-logging")]
         log::debug!(
@@ -27794,7 +27823,7 @@ impl AeronUriStringBuilder<CResource<aeron_uri_string_builder_t>> {
     #[doc = r" Creates zeroed native storage on the heap."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_heap() -> Self {
         let resource = ManagedCResource::<aeron_uri_string_builder_t>::new(
             move |ctx_field| {
@@ -27820,7 +27849,7 @@ impl AeronUriStringBuilder<CResource<aeron_uri_string_builder_t>> {
     #[doc = r" Creates zeroed native storage inline."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_stack() -> AeronUriStringBuilder<Inline<aeron_uri_string_builder_t>> {
         #[cfg(feature = "extra-logging")]
         log::debug!(
@@ -27959,54 +27988,6 @@ impl<S: ResourceStorage<aeron_uri_string_builder_t>> AeronUriStringBuilder<S> {
         }
     }
     #[inline]
-    pub fn sprint(&self, buffer: &mut [u8]) -> Result<i32, AeronCError> {
-        unsafe {
-            #[cfg(feature = "log-c-bindings")]
-            log::info!(
-                "{}({})",
-                stringify!(aeron_uri_string_builder_sprint),
-                [
-                    concat!("builder", ": ", stringify!(*mut aeron_uri_string_builder_t)).to_string(),
-                    format!("{} = {:?}", "buffer", buffer)
-                ]
-                .join(", ")
-            );
-            let result =
-                aeron_uri_string_builder_sprint(self.get_inner(), buffer.as_mut_ptr() as *mut _, buffer.len() as _);
-            #[cfg(feature = "log-c-bindings")]
-            log::info!("  -> {:?}", result);
-            if result < 0 {
-                return Err(AeronCError::from_code(result));
-            } else {
-                return Ok(result);
-            }
-        }
-    }
-    #[inline]
-    pub fn sprint_as_string(&self, max_length: usize) -> Result<String, AeronCError> {
-        let mut result = String::with_capacity(max_length);
-        self.sprint_into(&mut result)?;
-        Ok(result)
-    }
-    #[inline]
-    #[doc = "NOTE: allocation friendly method, the string capacity must be set as it will truncate string to capacity it will never grow the string. So if you pass String::new() it will write 0 chars"]
-    pub fn sprint_into(&self, dst_truncate_to_capacity: &mut String) -> Result<i32, AeronCError> {
-        let capacity = dst_truncate_to_capacity.capacity();
-        let vec = unsafe { dst_truncate_to_capacity.as_mut_vec() };
-        vec.clear();
-        vec.resize(capacity, 0);
-        let result = self.sprint(&mut vec[..]);
-        let len = match result {
-            Ok(_) => {
-                let len = vec.iter().position(|&b| b == 0).unwrap_or(capacity);
-                std::str::from_utf8(&vec[..len]).map_or_else(|e| e.valid_up_to(), |s| s.len())
-            }
-            Err(_) => 0,
-        };
-        vec.truncate(len);
-        result
-    }
-    #[inline]
     pub fn set_initial_position(
         &self,
         position: i64,
@@ -28040,6 +28021,30 @@ impl<S: ResourceStorage<aeron_uri_string_builder_t>> AeronUriStringBuilder<S> {
                 return Ok(result);
             }
         }
+    }
+    #[inline]
+    pub fn sprint_as_string(&self, max_length: usize) -> Result<String, AeronCError> {
+        let mut result = String::with_capacity(max_length);
+        self.sprint_into(&mut result)?;
+        Ok(result)
+    }
+    #[inline]
+    #[doc = "NOTE: allocation friendly method, the string capacity must be set as it will truncate string to capacity it will never grow the string. So if you pass String::new() it will write 0 chars"]
+    pub fn sprint_into(&self, dst_truncate_to_capacity: &mut String) -> Result<i32, AeronCError> {
+        let capacity = dst_truncate_to_capacity.capacity();
+        let vec = unsafe { dst_truncate_to_capacity.as_mut_vec() };
+        vec.clear();
+        vec.resize(capacity, 0);
+        let result = self.sprint(&mut vec[..]);
+        let len = match result {
+            Ok(_) => {
+                let len = vec.iter().position(|&b| b == 0).unwrap_or(capacity);
+                std::str::from_utf8(&vec[..len]).map_or_else(|e| e.valid_up_to(), |s| s.len())
+            }
+            Err(_) => 0,
+        };
+        vec.truncate(len);
+        result
     }
     #[doc = r" Borrow this handle without cloning its owner."]
     #[inline(always)]
@@ -28526,7 +28531,7 @@ impl AeronUri<CResource<aeron_uri_t>> {
     #[doc = r" Creates zeroed native storage on the heap."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_heap() -> Self {
         let resource = ManagedCResource::<aeron_uri_t>::new(
             move |ctx_field| {
@@ -28549,7 +28554,7 @@ impl AeronUri<CResource<aeron_uri_t>> {
     #[doc = r" Creates zeroed native storage inline."]
     #[doc = r" # Safety"]
     #[doc = r" For handles with native methods, initialise the native state"]
-    #[doc = r" before calling those methods. Zeroed storage is not a connection."]
+    #[doc = r" before calling those methods. Zeroed storage is not a connection"]
     pub unsafe fn new_zeroed_on_stack() -> AeronUri<Inline<aeron_uri_t>> {
         #[cfg(feature = "extra-logging")]
         log::debug!("creating zeroed empty resource on stack {}", stringify!(aeron_uri_t));
@@ -37542,4 +37547,3 @@ unsafe extern "C" fn aeron_agent_on_close_func_t_callback_for_once_closure_catch
         closure()
     })
 }
-

@@ -97,6 +97,7 @@ mod tests {
                 processing: crate::ArgProcessing::Default,
             },
             docs: Default::default(),
+            variadic: false,
         }
     }
 

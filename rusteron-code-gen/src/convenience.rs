@@ -136,6 +136,7 @@ mod tests {
                     arguments: vec![arg("context", "* mut example_context_t"), arg("value", "u64")],
                     return_type: arg("", ":: std :: os :: raw :: c_int"),
                     docs: Default::default(),
+                    variadic: false,
                 },
                 Method {
                     fn_name: "example_context_get_timeout_ms".into(),
@@ -143,6 +144,7 @@ mod tests {
                     arguments: vec![arg("context", "* mut example_context_t")],
                     return_type: arg("", "u64"),
                     docs: Default::default(),
+                    variadic: false,
                 },
             ],
             ..Default::default()
